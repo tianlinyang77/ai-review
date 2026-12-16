@@ -1,4 +1,5 @@
 import { digest } from './review-state.mjs';
+import { restrictedCiMessage, safeGateStatus } from './ci-publication.mjs';
 
 const MAX_FILE_ROWS = 20;
 const MAX_UNPOSITIONED_FINDINGS = 5;
@@ -247,6 +248,7 @@ export function safeCiBackfeedResult(result, restricted = false) {
   const pending = Number.isSafeInteger(result?.pending) && result.pending > 0 ? result.pending : 0;
   return {
     pending,
+    ...(restricted ? { gateStatus: safeGateStatus(result?.gateStatus) } : {}),
     ciEvidence: restricted ? [] : (result?.ciEvidence || []).map(safeCiEvidence).filter(Boolean).slice(0, 5),
   };
 }
@@ -254,7 +256,16 @@ export function safeCiBackfeedResult(result, restricted = false) {
 export function renderCiBackfeed({ run, result, restricted = false }) {
   const start = `<!-- github-ai-ci-backfeed:${run.id}:${run.run_attempt || 1}:start -->`;
   const end = `<!-- github-ai-ci-backfeed:${run.id}:${run.run_attempt || 1}:end -->`;
-  if (restricted) return `${start}\n<details>\n<summary>CI 结果：质量门禁未通过</summary>\n\n质量门禁检测到需处理的问题；敏感命中原文、字段值、路径和日志引用不在评论中展示，请由有权限的维护者查看原始报告并处理。\n\n</details>\n${end}`;
+  if (run.conclusion === 'success') {
+    const recovery = run.supersededRunIds?.length
+      ? '同一提交的后续工作流运行已通过，此前对应工作流的失败提示已更新。'
+      : `该运行第 ${run.run_attempt || 1} 次执行已通过，此前该运行的失败提示已更新。`;
+    return `${start}\n<details>\n<summary>CI 结果：${restricted ? '质量门禁已通过' : '该运行已通过'}</summary>\n\n${recovery}此状态仅对应本次 CI，不改变 PR 的代码审查结论。\n\n</details>\n${end}`;
+  }
+  if (restricted) {
+    const message = restrictedCiMessage(safeGateStatus(result?.gateStatus));
+    return `${start}\n<details>\n<summary>CI 结果：${message.title}</summary>\n\n${message.body}\n\n敏感命中原文、字段值、路径和日志引用不在评论中展示。\n\n</details>\n${end}`;
+  }
   const evidence = (result.ciEvidence || []).map(safeCiEvidence).filter(Boolean).slice(0, 5);
   const rows = evidence.map(item => [
     `- **${safeText(item.job, '失败任务', 160)}**：${safeText(item.cause, '已确认失败', 360)}`,
@@ -268,10 +279,16 @@ export function renderCiBackfeed({ run, result, restricted = false }) {
 }
 
 function mergeCiSection(body, section, run) {
-  const start = `<!-- github-ai-ci-backfeed:${run.id}:${run.run_attempt || 1}:start -->`;
-  const end = `<!-- github-ai-ci-backfeed:${run.id}:${run.run_attempt || 1}:end -->`;
-  const at = body.indexOf(start), after = body.indexOf(end);
-  let merged = at >= 0 && after >= at ? `${body.slice(0, at)}${section}${body.slice(after + end.length)}` : `${body.trim()}\n\n${section}`;
+  const existing = [...body.matchAll(/<!-- github-ai-ci-backfeed:(\d+):(\d+):start -->[\s\S]*?<!-- github-ai-ci-backfeed:\1:\2:end -->/g)]
+    .filter(match => match[1] === String(run.id) ||
+      (run.conclusion === 'success' && run.supersededRunIds?.includes(Number(match[1]))));
+  if (existing.some(match => match[1] === String(run.id) && Number(match[2]) > (run.run_attempt || 1))) return body;
+  // A success notification only repairs an existing failure; do not spam every
+  // green workflow into the PR review. Other workflow runs and PR text survive.
+  if (run.conclusion === 'success' && !existing.length) return body;
+  let merged = body;
+  for (const old of existing) merged = merged.replace(old[0], '');
+  merged = `${merged.trim()}\n\n${section}`;
   const sections = [...merged.matchAll(/<!-- github-ai-ci-backfeed:\d+:\d+:start -->[\s\S]*?<!-- github-ai-ci-backfeed:\d+:\d+:end -->/g)];
   for (const old of sections.slice(0, Math.max(0, sections.length - 5))) merged = merged.replace(old[0], '');
   return merged.replace(/\n{3,}/g, '\n\n').trim();
@@ -299,11 +316,11 @@ export async function updateReviewWithCiEvidence({ octokit, owner, repo, pullNum
   if (!review || !Number.isSafeInteger(review.id)) return { integrated: false, reason: 'review_not_found' };
   const section = renderCiBackfeed({ run, result, restricted });
   let body = mergeCiSection(review.body, section, run);
-  if (!restricted && (result.ciEvidence || []).some(item => item.relation === '相关')) {
+  if (body === review.body) return { integrated: true, duplicate: true, reviewId: review.id, body };
+  if (run.conclusion !== 'success' && !restricted && (result.ciEvidence || []).some(item => item.relation === '相关')) {
     body = body.replace(/^### [^\n]+\n\n[^\n]+/m,
       '### 🔴 需要修改\n\n代码审查与 CI 失败证据综合后，存在需要处理的问题。');
   }
-  if (body === review.body) return { integrated: true, duplicate: true, reviewId: review.id, body };
   if (Buffer.byteLength(body, 'utf8') >= 65000 || !await isCurrent()) return { integrated: false, reason: 'stale_or_too_long' };
   try {
     await octokit.rest.pulls.updateReview({ owner, repo, pull_number: pullNumber, review_id: review.id, body });

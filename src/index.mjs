@@ -11,7 +11,7 @@ import { createCiReviewer } from "./ci-review.mjs";
 import { reviewPrBatches } from "./pr-review.mjs";
 import { buildPrRepositoryContext } from './pr-context.mjs';
 import { deleteProgressComment, publishPrReview, updateReviewWithCiEvidence, upsertProgressComment } from './pr-publication.mjs';
-import { applyPendingCiBackfeeds } from './ci-backfeed.mjs';
+import { applyPendingCiBackfeeds, ciBackfeedIsCurrent } from './ci-backfeed.mjs';
 import { isUpstreamSyncBranch, isUpstreamSyncPullRequest } from './review-policy.mjs';
 import { ReviewState, ReviewQueue, limitModelConcurrency, stateDirectory } from './review-state.mjs';
 import { createModelUsageMeter, hasReportedUsage } from './model-usage.mjs';
@@ -176,7 +176,9 @@ async function reviewPullRequest(job) {
     apply: async record => {
       const outcome = await updateReviewWithCiEvidence({ octokit, owner, repo, pullNumber, headSha: currentPr.head.sha,
         botLogin, run: record.run, result: record.result, restricted: record.restricted,
-        reviewId: preferredReview?.id, reviewBody: preferredReview?.body, isCurrent });
+        reviewId: preferredReview?.id, reviewBody: preferredReview?.body,
+        isCurrent: async () => await isCurrent() &&
+          await ciBackfeedIsCurrent({ octokit, owner, repo, headSha: currentPr.head.sha, run: record.run }) });
       if (outcome.integrated && typeof outcome.body === 'string') preferredReview = { id: outcome.reviewId, body: outcome.body };
       return outcome;
     } });
