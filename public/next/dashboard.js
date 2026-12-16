@@ -522,7 +522,7 @@ function renderQueue() {
 function render(data) {
   snapshot = data;
   text('lastUpdated', formatClock(data.generatedAt));
-  text('workerMetric', `工作线程 ${data.runtime.activeWorkers} / ${data.runtime.queueWorkers}`);
+  text('workerMetric', `审查 ${data.runtime.activeWorkers} / ${data.runtime.queueWorkers}${data.runtime.recoveryActive ? ' · CI 回填中' : ''}`);
   text('pendingMetric', data.totals.pending);
   text('runningMetric', data.totals.running);
   text('attentionMetric', data.totals.attention);
@@ -531,12 +531,15 @@ function render(data) {
   text('modelName', data.runtime.model || '未配置');
   text('apiFormat', data.runtime.apiFormat || '未配置');
   text('queueWorkers', `${data.runtime.activeWorkers} / ${data.runtime.queueWorkers}`);
-  text('modelConcurrency', data.runtime.modelConcurrency || '—');
+  const pressure = data.runtime.modelPressure;
+  text('modelConcurrency', pressure
+    ? `${pressure.active} / ${data.runtime.modelConcurrency} · 等待 ${pressure.waiting}`
+    : data.runtime.modelConcurrency || '—');
   text('uptime', formatUptime(data.service.uptimeSeconds));
   text('prReviewState', data.service.automaticPrReview ? '已启用' : '未启用');
   text('ciReviewState', data.service.ciFailureReview ? '已启用' : '未启用');
   ui.servicePill.classList.toggle('healthy', data.service.status === 'healthy');
-  ui.servicePill.lastElementChild.textContent = data.runtime.modelConfigured ? '数据已连接' : '模型未配置';
+  ui.servicePill.lastElementChild.textContent = data.service.status === 'healthy' ? '数据已连接' : data.service.statusLabel;
   renderUsage();
   renderMeter(data);
   renderRankings(data);

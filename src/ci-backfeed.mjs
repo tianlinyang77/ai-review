@@ -6,6 +6,32 @@ const scopeKey = ({ repository, pullNumber, headSha }) =>
 export const ciBackfeedRecordKey = ({ repository, pullNumber, headSha, run }) =>
   `ci-backfeed/v1/${scopeKey({ repository, pullNumber, headSha })}/${run.id}/${run.run_attempt || 1}`;
 
+function successKey(record) {
+  const { workflow_id, run_number } = record.run;
+  if (!Number.isSafeInteger(workflow_id) || !Number.isSafeInteger(run_number)) return null;
+  return `ci-success/v1/${scopeKey(record)}/${workflow_id}`;
+}
+
+// A successful run can finish before an older failure has saved its analysis.
+// Serialize with publication so an already-applied failure is visible to recovery.
+export async function rememberCiSuccess(state, record) {
+  const key = successKey(record);
+  if (!state || !key) return;
+  await withScopeLock(scopeKey(record), async () => {
+    const latest = await state.read(key);
+    if (!latest || latest.runNumber < record.run.run_number) {
+      await state.write(key, { runNumber: record.run.run_number });
+    }
+  });
+}
+
+export async function supersededByCiSuccess(state, record) {
+  const key = successKey(record);
+  if (!state || !key || record.run.conclusion === 'success') return false;
+  const latest = await state.read(key);
+  return latest?.runNumber > record.run.run_number;
+}
+
 export async function ciBackfeedIsCurrent({ octokit, owner, repo, headSha, run }) {
   const { data: latest } = await octokit.rest.actions.getWorkflowRun({ owner, repo, run_id: run.id });
   return latest.status === 'completed' && latest.head_sha === headSha &&
@@ -43,7 +69,7 @@ export async function savePendingCiBackfeed(state, record) {
   return saved;
 }
 
-export async function applyPendingCiBackfeeds({ state, repository, pullNumber, headSha, apply }) {
+export async function applyPendingCiBackfeeds({ state, successState, repository, pullNumber, headSha, apply }) {
   if (!state?.entries || typeof apply !== 'function') return { applied: 0, deferred: 0 };
   const scope = scopeKey({ repository, pullNumber, headSha });
   return withScopeLock(scope, async () => {
@@ -54,7 +80,7 @@ export async function applyPendingCiBackfeeds({ state, repository, pullNumber, h
     for (const snapshot of pending) {
       const record = await state.read(snapshot.key);
       if (record?.status !== 'pending') continue;
-      if (scoped.some(other => (other.run.id === record.run.id &&
+      if (await supersededByCiSuccess(successState, record) || scoped.some(other => (other.run.id === record.run.id &&
         (other.run.run_attempt || 1) > (record.run.run_attempt || 1)) ||
         (other.run.conclusion === 'success' && other.run.supersededRunIds?.includes(record.run.id)))) {
         await state.write(record.key, { ...record, status: 'superseded', updatedAt: Date.now() });

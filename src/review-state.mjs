@@ -43,9 +43,11 @@ export class ReviewQueue {
     this.pendingDirectory = path.join(directory, 'pending-jobs');
     this.claimChain = Promise.resolve();
   }
-  async enqueue(job) {
+  async enqueue(job, { skipReason } = {}) {
     const id = randomUUID();
-    await this.writeQueued({ ...job, id, status: 'queued', createdAt: Date.now() });
+    const record = { ...job, id, createdAt: Date.now() };
+    if (skipReason) await this.update(record, 'skipped', { reason: skipReason });
+    else await this.writeQueued({ ...record, status: 'queued' });
     return id;
   }
   async get(id) { return this.store.read(id); }
@@ -76,20 +78,22 @@ export class ReviewQueue {
       else if (job.status === 'queued') await this.markPending(job.id);
     }
   }
-  async next(now = Date.now()) { return (await this.store.entries(this.pendingDirectory))
-    .filter(j => j.status === 'queued' && (!Number.isFinite(j.notBefore) || j.notBefore <= now))
-    .sort((a, b) => a.createdAt - b.createdAt)[0]; }
+  async next(now = Date.now(), eligible = () => true) { return (await this.store.entries(this.pendingDirectory))
+    .filter(j => j.status === 'queued' && (!Number.isFinite(j.notBefore) || j.notBefore <= now) && eligible(j))
+    .sort((a, b) => (a.yieldedAt ?? a.createdAt) - (b.yieldedAt ?? b.createdAt))[0]; }
   // Serialize claims inside the single service process. Multiple queue workers
   // may process different jobs concurrently, but can never claim the same file.
-  async claimNext() {
+  async claimNext(eligible) {
     let release;
     const previous = this.claimChain;
     this.claimChain = new Promise(resolve => { release = resolve; });
     await previous;
     try {
-      const job = await this.next();
+      const job = await this.next(Date.now(), eligible);
       if (!job) return undefined;
       const claimed = { ...job, status: 'running', updatedAt: Date.now() };
+      delete claimed.notBefore;
+      delete claimed.reason;
       await this.store.write(job.id, claimed);
       await this.removeMarker(job.id);
       return claimed;
@@ -99,13 +103,4 @@ export class ReviewQueue {
   }
 }
 
-export function limitModelConcurrency(client, limit = 2) {
-  let active = 0;
-  const waiting = [];
-  return { ...client, async generateReview(options) {
-    if (active >= limit) await new Promise(resolve => waiting.push(resolve));
-    else active++;
-    try { return await client.generateReview(options); }
-    finally { const next = waiting.shift(); if (next) next(); else active--; }
-  } };
-}
+export { limitModelConcurrency } from './model-concurrency.mjs';

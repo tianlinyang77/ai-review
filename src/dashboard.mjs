@@ -23,6 +23,10 @@ const statusLabels = {
 
 const reasonLabels = {
   worker_error: '任务执行异常',
+  provider_retry_scheduled: '模型通道异常，等待自动续审',
+  pr_yielded: '大 PR 已保存进度，排队续审',
+  provider_retry_exhausted: '模型通道重试次数已用尽',
+  model_authentication: '模型鉴权或权限失败',
   model_not_configured: '模型尚未配置',
   upstream_sync_pr: '上游同步任务',
   repository_not_allowed: '仓库未启用',
@@ -321,6 +325,8 @@ export function dashboardAuthorized(request, configuredToken) {
 export async function createDashboardSnapshot({
   queue,
   activeWorkers = 0,
+  recoveryActive = false,
+  modelPressure,
   queueWorkers = 0,
   modelConcurrency = 0,
   model = null,
@@ -346,8 +352,8 @@ export async function createDashboardSnapshot({
   return {
     generatedAt: new Date(now).toISOString(),
     service: {
-      status: modelConfigured ? 'healthy' : 'attention',
-      statusLabel: modelConfigured ? '服务正常' : '模型未配置',
+      status: modelConfigured && !modelPressure?.retryAt ? 'healthy' : 'attention',
+      statusLabel: !modelConfigured ? '模型未配置' : modelPressure?.retryAt ? '模型通道恢复中' : '服务正常',
       uptimeSeconds: Math.max(0, Math.round(uptimeSeconds)),
       automaticPrReview: true,
       ciFailureReview: true,
@@ -362,6 +368,7 @@ export async function createDashboardSnapshot({
     },
     runtime: {
       activeWorkers: safeInteger(activeWorkers),
+      recoveryActive, modelPressure,
       queueWorkers: safeInteger(queueWorkers),
       modelConcurrency: safeInteger(modelConcurrency),
       model: typeof model === 'string' && model ? model.slice(0, 100) : null,

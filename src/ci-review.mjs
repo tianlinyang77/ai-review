@@ -3,9 +3,16 @@ import { analyzeCiJobs } from './ci-analysis.mjs';
 import { isRestrictedCi, safeGateStatus } from './ci-publication.mjs';
 import { isUpstreamSyncBranch, isUpstreamSyncPullRequest } from './review-policy.mjs';
 import { safeCiBackfeedResult, updateReviewWithCiEvidence } from './pr-publication.mjs';
-import { applyPendingCiBackfeeds, ciBackfeedIsCurrent, ciBackfeedRecordKey, savePendingCiBackfeed } from './ci-backfeed.mjs';
+import { applyPendingCiBackfeeds, ciBackfeedIsCurrent, ciBackfeedRecordKey, rememberCiSuccess,
+  savePendingCiBackfeed, supersededByCiSuccess } from './ci-backfeed.mjs';
 export { redact } from './ci-evidence.mjs';
 const failures = new Set(['failure', 'timed_out', 'startup_failure', 'action_required']);
+// A success can clear a previous failure. Cancelled runs can still contain failed jobs.
+export function isIneligibleRun(run) {
+  return run?.status !== 'completed' ||
+    (!failures.has(run.conclusion) && run.conclusion !== 'success' && run.conclusion !== 'cancelled');
+}
+
 export const shouldReviewRun = (run, jobs = []) => run?.status === 'completed' &&
   (failures.has(run.conclusion) || (run.conclusion === 'cancelled' && jobs.some(job => failures.has(job.conclusion))));
 
@@ -38,8 +45,7 @@ export function createCiReviewer({ modelClient, botLogin, readJobLog = jobLog, s
   return async function review({ octokit, payload }) {
     const run = payload.workflow_run;
     const recovery = run?.conclusion === 'success';
-    if (run?.status !== 'completed' || (!recovery && !failures.has(run.conclusion) && run.conclusion !== 'cancelled'))
-      return { status: 'skipped', reason: 'run_not_eligible' };
+    if (isIneligibleRun(run)) return { status: 'skipped', reason: 'run_not_eligible' };
     if (isUpstreamSyncBranch(run.head_branch)) return { status: 'skipped', reason: 'upstream_sync_pr' };
     const owner = payload.repository.owner.login, repo = payload.repository.name;
     const key = `${owner}/${repo}/${run.id}/${run.run_attempt || 1}`;
@@ -63,6 +69,7 @@ export function createCiReviewer({ modelClient, botLogin, readJobLog = jobLog, s
       }
       console.log(`[CI Review] resolve run=${run.id} method=${association.method} prs=${association.linked.map(p => p.number).join(',')}`);
       let integrated = 0, deferred = 0, duplicates = 0, unfinished = 0, skippedSync = 0;
+      let firstAttemptSucceeded = false;
       for (const linked of association.linked) {
         const { data: pr } = await octokit.rest.pulls.get({ owner, repo, pull_number: linked.number });
         if (pr.state !== 'open' || pr.draft || pr.base.repo.full_name !== payload.repository.full_name) continue;
@@ -70,19 +77,23 @@ export function createCiReviewer({ modelClient, botLogin, readJobLog = jobLog, s
         if (association.method.startsWith('exact') && (!sameRepo(pr.head.repo?.full_name, run.head_repository.full_name) || pr.head.ref !== run.head_branch)) continue;
         if (isUpstreamSyncPullRequest(pr)) { skippedSync++; continue; }
         if (!await ciBackfeedIsCurrent({ octokit, owner, repo, headSha: pr.head.sha, run })) continue;
+        const recordIdentity = { repository: payload.repository.full_name, pullNumber: pr.number, headSha: pr.head.sha, run };
+        if (recovery) await rememberCiSuccess(state, recordIdentity);
+        else if (await supersededByCiSuccess(state, recordIdentity)) continue;
         const supersededRunIds = recovery ? await findSupersededRuns({
           state: backfeedState, octokit, owner, repo, repository: payload.repository.full_name, pr, run,
         }) : [];
-        if (recovery && (run.run_attempt || 1) === 1 && !supersededRunIds.length)
-          return { status: 'skipped', reason: 'first_attempt_succeeded' };
-        const recordIdentity = { repository: payload.repository.full_name, pullNumber: pr.number, headSha: pr.head.sha, run };
+        if (recovery && (run.run_attempt || 1) === 1 && !supersededRunIds.length) {
+          firstAttemptSucceeded = true;
+          continue;
+        }
         const recordKey = ciBackfeedRecordKey(recordIdentity);
         const previous = backfeedState ? await backfeedState.read(recordKey) : null;
         const isCurrent = async () => {
           const { data: latest } = await octokit.rest.pulls.get({ owner, repo, pull_number: pr.number });
           return latest.state === 'open' && !latest.draft && latest.head.sha === pr.head.sha && latest.base.sha === pr.base.sha;
         };
-        const applyStored = () => applyPendingCiBackfeeds({ state: backfeedState, repository: payload.repository.full_name,
+        const applyStored = () => applyPendingCiBackfeeds({ state: backfeedState, successState: state, repository: payload.repository.full_name,
           pullNumber: pr.number, headSha: pr.head.sha,
           apply: record => updateReviewWithCiEvidence({ octokit, owner, repo, pullNumber: pr.number,
             headSha: pr.head.sha, botLogin, run: record.run, result: record.result,
@@ -130,6 +141,7 @@ export function createCiReviewer({ modelClient, botLogin, readJobLog = jobLog, s
         console.log(`[CI Review] backfeed run=${run.id} pr=${pr.number} integrated=${replay.applied} deferred=${replay.deferred}`);
       }
       const handled = integrated || deferred || duplicates;
+      if (!handled && firstAttemptSucceeded) return { status: 'skipped', reason: 'first_attempt_succeeded' };
       return { status: unfinished ? 'paused' : handled ? 'done' : 'skipped',
         summary: { integrated, deferred, duplicates, unfinished, skippedSync },
         reason: handled ? undefined : skippedSync ? 'upstream_sync_pr' : 'stale_or_ineligible_pr' };

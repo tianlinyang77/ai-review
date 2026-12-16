@@ -1,0 +1,224 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { setImmediate } from 'node:timers/promises';
+import test from 'node:test';
+import { reviewPrBatches } from '../src/pr-review.mjs';
+import { createModelUsageMeter } from '../src/model-usage.mjs';
+import { limitModelConcurrency, ReviewState } from '../src/review-state.mjs';
+
+const patch = '@@ -0,0 +1,200 @@\n' + '+answer = read(input)\n'.repeat(200);
+const file = { filename: 'a.py', status: 'added', patch };
+const finding = {
+  priority: 'P2', title: 'Missing input guard', file: 'a.py', line: 1,
+  trigger: 'empty input', evidence: 'read(input) called directly',
+  impact: 'read throws', suggestion: 'check the input',
+};
+const candidate = JSON.stringify({ findings: [finding] });
+const clean = JSON.stringify({ findings: [] });
+const confirmed = JSON.stringify({ confirmed: [0] });
+const options = { repository: 'example/project', pullNumber: 1, title: 'Example', files: [file], log() {} };
+const timeout = () => new DOMException('request timed out', 'TimeoutError');
+const httpError = status => Object.assign(new Error('upstream body must stay private'), { status });
+
+async function makeState(t) {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'pr-reliability-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  return new ReviewState(directory);
+}
+
+test('a generation timeout retries the same splittable batch once with a longer limit', async () => {
+  const calls = [];
+  const client = { async generateReview(request) {
+    calls.push(request);
+    if (calls.length === 1) throw timeout();
+    return clean;
+  } };
+  const result = await reviewPrBatches({ ...options, client });
+  assert.equal(result.partial, false);
+  assert.deepEqual(calls.map(r => r.stage), ['generation', 'generation']);
+  assert.equal(calls[0].input, calls[1].input);
+  assert.equal(calls[1].timeoutMs, 300000);
+  assert.equal(typeof calls[0].isCurrent, 'function');
+  assert.equal(result.providerFailure, null);
+});
+
+test('persistent generation timeouts leave the original batch incomplete without splitting', async t => {
+  const state = await makeState(t);
+  let calls = 0;
+  const client = { async generateReview() { calls++; throw timeout(); } };
+  const result = await reviewPrBatches({ ...options, client, state });
+  assert.equal(calls, 2);
+  assert.equal(result.partial, true);
+  assert.equal(result.completed, 0);
+  const [record] = await state.entries();
+  assert.equal(record.results[0].children, undefined);
+  assert.equal(record.results[0].failure.code, 'timeout');
+});
+
+test('only oversized generation input splits; continuation reuses its completed child', async t => {
+  const state = await makeState(t);
+  const inputs = [];
+  const client = { async generateReview({ input }) {
+    inputs.push(input);
+    if (inputs.length === 1) throw httpError(413);
+    if (inputs.length === 3) throw httpError(503);
+    return clean;
+  } };
+  const first = await reviewPrBatches({ ...options, client, state });
+  assert.equal(first.providerFailure, 'unavailable');
+  assert.equal(first.partial, true);
+  const [saved] = await state.entries();
+  assert.deepEqual(saved.results[0].children.map(child => child.complete), [true, false]);
+  const resumed = await reviewPrBatches({ ...options, client, state });
+  assert.equal(resumed.partial, false);
+  assert.equal(inputs.length, 4);
+  assert.equal(inputs[3], inputs[2]);
+});
+
+for (const [problem, fail, expectedAttempts] of [
+  ['timeout', timeout, 2],
+  ['oversized input', () => httpError(413), 1],
+  ['non-retryable request error', () => httpError(400), 1],
+  ['provider outage', () => httpError(503), 1],
+]) {
+  test(`verification ${problem} preserves candidates and resumes directly from verification`, async t => {
+    const state = await makeState(t);
+    const calls = [];
+    let resume = false;
+    let savedBeforeVerify;
+    const client = { async generateReview(request) {
+      calls.push(request);
+      if (request.stage === 'generation') return candidate;
+      savedBeforeVerify ??= (await state.entries())[0].results[0];
+      if (!resume) throw fail();
+      return confirmed;
+    } };
+    const first = await reviewPrBatches({ ...options, state, client });
+    assert.equal(first.partial, true);
+    assert.equal(first.findings, 0);
+    assert.equal(first.providerFailure, problem === 'provider outage' ? 'unavailable' : null);
+    if (problem === 'non-retryable request error') assert.equal(first.retryableVerificationFailures, 0);
+    assert.equal(calls.length, 1 + expectedAttempts);
+    assert.equal(typeof calls[1].isCurrent, 'function');
+    if (problem === 'timeout') {
+      assert.equal(calls[1].input, calls[2].input);
+      assert.equal(calls[2].timeoutMs, 300000);
+    }
+    assert.deepEqual(savedBeforeVerify.pendingVerification.findings, [finding]);
+    const [saved] = await state.entries();
+    assert.deepEqual(saved.results[0].pendingVerification.findings, [finding]);
+    assert.deepEqual(saved.results[0].findings, []);
+    assert.equal(saved.results[0].failure.phase, 'verification');
+    resume = true;
+    const second = await reviewPrBatches({ ...options, state, client });
+    assert.deepEqual(second.reviewFindings, [finding]);
+    assert.equal(second.partial, false);
+    assert.equal(calls.filter(r => r.stage === 'generation').length, 1);
+    assert.equal(calls.at(-1).stage, 'verification');
+  });
+}
+
+const threeBatches = { ...options, batchChars: 5200, files: ['a.py', 'b.py', 'c.py'].map(filename => ({ ...file, filename })) };
+
+test('a fast slot picks up the third batch while the first is still in flight', async () => {
+  const slow = Promise.withResolvers();
+  const calls = [];
+  const client = { async generateReview({ input }) {
+    calls.push(input.match(/FILE: (\w+\.py)/)[1]);
+    if (input.includes('FILE: a.py')) await slow.promise;
+    return clean;
+  } };
+  const review = reviewPrBatches({ ...threeBatches, client });
+  await setImmediate();
+  slow.resolve();
+  assert.deepEqual(calls, ['a.py', 'b.py', 'c.py']);
+  assert.equal((await review).completed, 3);
+  const bounded = await reviewPrBatches({ ...threeBatches, client, maxBatches: 1 });
+  assert.equal(bounded.completed, 1);
+  assert.equal(bounded.pending, 2);
+});
+
+test('the metered limiter stops waiting work after a gateway outage', async () => {
+  let calls = 0;
+  const limited = limitModelConcurrency({ async generateReview() {
+    calls++;
+    await setImmediate();
+    throw httpError(503);
+  } }, 1, { log() {} });
+  const meter = createModelUsageMeter(limited);
+  const result = await meter.createScope().run(() => reviewPrBatches({ ...threeBatches, client: meter.client }));
+  assert.equal(calls, 1);
+  assert.equal(result.providerFailure, 'unavailable');
+  assert.equal(result.cancelled, false);
+  assert.equal(result.pending, 1);
+  assert.equal(limited.pressure().waiting, 0);
+});
+
+test('a peer outage stops follow-up verification and subsequent groups, preserving in-flight candidates', async t => {
+  const state = await makeState(t);
+  const calls = [];
+  const client = { async generateReview(request) {
+    calls.push(request);
+    if (request.input.includes('FILE: b.py')) throw httpError(429);
+    await setImmediate();
+    return candidate;
+  } };
+  const result = await reviewPrBatches({ ...threeBatches, client, state });
+  assert.equal(result.providerFailure, 'unavailable');
+  assert.equal(result.cancelled, false);
+  assert.equal(result.findings, 0);
+  assert.deepEqual(calls.map(r => r.stage), ['generation', 'generation']);
+  const [saved] = await state.entries();
+  assert.deepEqual(saved.results[0].pendingVerification.findings, [finding]);
+  assert.equal(saved.results[2], null);
+  assert.ok(!JSON.stringify(saved).includes('upstream body must stay private'));
+});
+
+test('provider authentication failure aborts subsequent groups and a concurrent format retry', async () => {
+  let calls = 0;
+  const client = { async generateReview() {
+    if (++calls === 1) throw httpError(401);
+    await setImmediate();
+    return 'not json';
+  } };
+  const result = await reviewPrBatches({ ...threeBatches, client });
+  assert.equal(calls, 2);
+  assert.equal(result.providerFailure, 'authentication');
+  assert.equal(result.partial, true);
+});
+
+test('provider failure inside a split leaves its unattempted child pending', async t => {
+  const state = await makeState(t);
+  let calls = 0;
+  const client = { async generateReview() {
+    if (++calls === 1) throw httpError(413);
+    throw Object.assign(new Error('offline'), { code: 'provider_cooldown' });
+  } };
+  const result = await reviewPrBatches({ ...options, state, client });
+  assert.equal(calls, 2);
+  assert.equal(result.providerFailure, 'unavailable');
+  const [saved] = await state.entries();
+  assert.equal(saved.results[0].children[1], null);
+});
+
+test('an ordinary bad request is not retried', async () => {
+  let calls = 0;
+  const client = { async generateReview() { calls++; throw httpError(400); } };
+  const result = await reviewPrBatches({ ...options, client });
+  assert.equal(calls, 1);
+  assert.equal(result.partial, true);
+  assert.equal(result.providerFailure, null);
+});
+
+test('a changed snapshot cancels the task and a failed version lookup propagates to the worker', async () => {
+  for (const code of ['snapshot_changed', 'snapshot_unavailable']) {
+    let calls = 0;
+    const client = { async generateReview() { calls++; throw Object.assign(new Error(code), { code }); } };
+    const run = reviewPrBatches({ ...options, client });
+    if (code === 'snapshot_unavailable') await assert.rejects(run, { code });
+    else assert.equal((await run).cancelled, true);
+    assert.equal(calls, 1);
+  }
+});

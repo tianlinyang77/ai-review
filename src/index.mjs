@@ -7,16 +7,16 @@ import http from "node:http";
 import { createNodeMiddleware } from "@octokit/webhooks";
 import { App } from "octokit";
 import { createModelClient } from "./model-client.mjs";
-import { createCiReviewer } from "./ci-review.mjs";
+import { createCiReviewer, isIneligibleRun } from "./ci-review.mjs";
 import { reviewPrBatches } from "./pr-review.mjs";
 import { buildPrRepositoryContext } from './pr-context.mjs';
 import { deleteProgressComment, publishPrReview, updateReviewWithCiEvidence, upsertProgressComment } from './pr-publication.mjs';
 import { applyPendingCiBackfeeds, ciBackfeedIsCurrent } from './ci-backfeed.mjs';
 import { isUpstreamSyncBranch, isUpstreamSyncPullRequest } from './review-policy.mjs';
 import { ReviewState, ReviewQueue, limitModelConcurrency, stateDirectory } from './review-state.mjs';
-import { createModelUsageMeter, hasReportedUsage } from './model-usage.mjs';
+import { createModelUsageMeter } from './model-usage.mjs';
 import { createDashboardSnapshot, dashboardAuthorized, dashboardHeaders, loadDashboardAssets } from './dashboard.mjs';
-import { verificationRetryDecision } from './retry-policy.mjs';
+import { createReviewDispatcher } from './review-dispatcher.mjs';
 
 const requiredEnvironment = [
   "GITHUB_APP_ID",
@@ -61,18 +61,21 @@ const dashboardAssets = await loadDashboardAssets();
 
 const reviewState = new ReviewState();
 const reviewQueue = new ReviewQueue();
+const ciState = new ReviewState(path.join(stateDirectory(), 'ci'));
 const ciBackfeedState = new ReviewState(path.join(stateDirectory(), 'ci-backfeed'));
 await reviewQueue.recover();
 const { data: appInfo } = await githubApp.octokit.request('GET /app');
 const botLogin = `${appInfo.slug}[bot]`;
-const reviewCi = createCiReviewer({ modelClient, botLogin, state: new ReviewState(path.join(stateDirectory(), 'ci')), backfeedState: ciBackfeedState });
+const reviewCi = createCiReviewer({ modelClient, botLogin, state: ciState, backfeedState: ciBackfeedState });
 githubApp.webhooks.on('workflow_run.completed', async (context) => {
   const repository = context.payload.repository.full_name.toLowerCase();
   if (allowedRepositories.size && !allowedRepositories.has(repository)) return;
   const run = context.payload.workflow_run;
   if (isUpstreamSyncBranch(run.head_branch)) return;
   await reviewQueue.enqueue({ kind: 'ci', repository: context.payload.repository.full_name,
-    installationId: context.payload.installation.id, runId: run.id, runAttempt: run.run_attempt || 1, headSha: run.head_sha });
+    installationId: context.payload.installation.id, runId: run.id, runAttempt: run.run_attempt || 1,
+    headSha: run.head_sha, runConclusion: run.conclusion },
+    { skipReason: isIneligibleRun(run) ? 'run_not_eligible' : undefined });
 });
 
 githubApp.webhooks.on(
@@ -105,7 +108,7 @@ githubApp.webhooks.onError((error) => {
   console.error(`[Webhook] ${safeErrorMessage(error)}`);
 });
 
-async function reviewPullRequest(job) {
+async function reviewPullRequest(job, shouldYield) {
   const { repository, pullNumber } = job;
   if (allowedRepositories.size && !allowedRepositories.has(repository.toLowerCase())) return { status: 'skipped' };
   const [owner, repo] = repository.split('/');
@@ -158,7 +161,7 @@ async function reviewPullRequest(job) {
     prDescription: currentPr.body || '', repositoryContext,
     headSha: currentPr.head.sha, baseSha: currentPr.base.sha, totalFiles: currentPr.changed_files, state: reviewState,
     batchChars: positiveInteger(process.env.AI_REVIEW_BATCH_CHARS, 10000),
-    isCurrent,
+    isCurrent, shouldYield,
     onProgress: async progress => {
       if (Date.now() - lastPublished < 60000 || !await isCurrent()) return;
       await upsertProgressComment({ octokit, owner, repo, pullNumber, headSha: currentPr.head.sha, botLogin, body: progress.body });
@@ -166,12 +169,16 @@ async function reviewPullRequest(job) {
     },
   });
   if (result.cancelled || !await isCurrent()) return { status: 'stale' };
+  const summary = { batches: result.batches, completed: result.completed, pending: result.pending,
+    failures: result.failures, findings: result.findings, reviewedFiles: result.reviewedFiles, partial: result.partial };
+  if (result.providerFailure) return { providerFailure: result.providerFailure, summary };
+  if (result.yielded && result.pending) return { yielded: true, summary };
 
   const publication = await publishPrReview({ octokit, owner, repo, pullNumber, pr: currentPr, files, result, botLogin, isCurrent });
   if (publication.stale) return { status: 'stale' };
   let preferredReview = Number.isSafeInteger(publication.reviewId) && typeof publication.reviewBody === 'string'
     ? { id: publication.reviewId, body: publication.reviewBody } : null;
-  const backfeed = await applyPendingCiBackfeeds({ state: ciBackfeedState, repository, pullNumber,
+  const backfeed = await applyPendingCiBackfeeds({ state: ciBackfeedState, successState: ciState, repository, pullNumber,
     headSha: currentPr.head.sha,
     apply: async record => {
       const outcome = await updateReviewWithCiEvidence({ octokit, owner, repo, pullNumber, headSha: currentPr.head.sha,
@@ -191,9 +198,7 @@ async function reviewPullRequest(job) {
     `[Review] ${result.partial ? 'partial' : 'complete'} repository=${repository} pr=${pullNumber} batches=${result.batches} completed=${result.completed} pending=${result.pending} failedBatches=${result.failures}`,
   );
   return { status: result.retryableVerificationFailures ? 'retry' : result.pending || result.failures ? 'paused' : 'done',
-    retryableVerificationFailures: result.retryableVerificationFailures,
-    summary: { batches: result.batches, completed: result.completed, pending: result.pending, failures: result.failures,
-      findings: result.findings, reviewedFiles: result.reviewedFiles, partial: result.partial } };
+    retryableVerificationFailures: result.retryableVerificationFailures, summary };
 }
 
 async function reviewWorkflowRun(job) {
@@ -202,50 +207,18 @@ async function reviewWorkflowRun(job) {
   const octokit = await githubApp.getInstallationOctokit(job.installationId);
   const { data: run } = await octokit.rest.actions.getWorkflowRun({ owner, repo, run_id: job.runId });
   if (run.run_attempt !== job.runAttempt || run.status !== 'completed') return { status: 'skipped', reason: 'run_attempt_changed_or_unfinished' };
+  if (job.runConclusion === 'success' && run.conclusion !== 'success') {
+    return { status: 'queued', runConclusion: run.conclusion };
+  }
   if (isUpstreamSyncBranch(run.head_branch)) return { status: 'skipped', reason: 'upstream_sync_pr' };
   return reviewCi({ octokit, payload: { workflow_run: run,
     repository: { owner: { login: owner }, name: repo, full_name: job.repository } } });
 }
 
-// Only this process consumes the durable inbox. Claims remain serialized while
-// different jobs can run concurrently. The global model semaphore is the final
-// provider-load boundary across every PR and CI worker.
-let dispatcherBusy = false;
-let activeWorkers = 0;
-async function processQueuedJob(job) {
-  const usageScope = modelUsageMeter.createScope(job.usage);
-  try {
-    const { status, ...result } = await usageScope.run(() =>
-      job.kind === 'ci' ? reviewWorkflowRun(job) : reviewPullRequest(job));
-    const usage = usageScope.snapshot();
-    if (status === 'retry') {
-      const decision = verificationRetryDecision(job, { limit: verificationRetryLimit, baseDelayMs: verificationRetryDelayMs });
-      const { status: retryStatus, ...retryState } = decision;
-      await reviewQueue.update(job, retryStatus, { ...result, ...retryState, ...(hasReportedUsage(usage) ? { usage } : {}) });
-      return;
-    }
-    await reviewQueue.update(job, status, { ...result, ...(hasReportedUsage(usage) ? { usage } : {}) });
-  } catch (error) {
-    console.error(`[Review queue] error=${error.name || 'Error'}`);
-    const usage = usageScope.snapshot();
-    await reviewQueue.update(job, 'paused', { reason: 'worker_error',
-      ...(hasReportedUsage(usage) ? { usage } : {}) }).catch(() => {});
-  }
-}
-const workerTimer = setInterval(async () => {
-  if (dispatcherBusy) return;
-  dispatcherBusy = true;
-  try {
-    while (activeWorkers < queueWorkerConcurrency) {
-      const job = await reviewQueue.claimNext();
-      if (!job) break;
-      activeWorkers++;
-      void processQueuedJob(job).finally(() => { activeWorkers--; });
-    }
-  } catch (error) {
-    console.error(`[Review queue dispatcher] error=${error.name || 'Error'}`);
-  } finally { dispatcherBusy = false; }
-}, 1000);
+const dispatcher = createReviewDispatcher({ queue: reviewQueue, workers: queueWorkerConcurrency,
+  meter: modelUsageMeter, reviewPullRequest, reviewWorkflowRun,
+  verificationRetry: { limit: verificationRetryLimit, baseDelayMs: verificationRetryDelayMs } });
+const workerTimer = setInterval(dispatcher.dispatch, 1000);
 
 function positiveInteger(value, fallback) {
   const parsed = Number.parseInt(value || "", 10);
@@ -265,6 +238,7 @@ const middleware = createNodeMiddleware(githubApp.webhooks, {
   path: "/api/webhook",
 });
 
+let dashboardRead;
 const server = http.createServer(async (request, response) => {
   const pathname = new URL(
     request.url || "/",
@@ -307,9 +281,11 @@ const server = http.createServer(async (request, response) => {
       return;
     }
     try {
-      const snapshot = await createDashboardSnapshot({ queue: reviewQueue, activeWorkers,
+      // Share a single full history scan among concurrent authorized viewers.
+      dashboardRead ??= createDashboardSnapshot({ queue: reviewQueue, ...dispatcher.runtime(),
         queueWorkers: queueWorkerConcurrency, modelConcurrency, model: modelClient.model,
-        apiFormat: modelClient.format, modelConfigured });
+        apiFormat: modelClient.format, modelConfigured }).finally(() => { dashboardRead = undefined; });
+      const snapshot = await dashboardRead;
       response.writeHead(200, dashboardHeaders('application/json; charset=utf-8'));
       response.end(JSON.stringify(snapshot));
     } catch {

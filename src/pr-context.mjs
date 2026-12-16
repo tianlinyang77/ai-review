@@ -68,20 +68,51 @@ function importPaths(moduleName, filename, roots) {
   return [`${stem}.py`, `${stem}/__init__.py`];
 }
 
+function importedCallTargets(lines) {
+  const called = new Set();
+  for (const raw of lines) {
+    if (!raw.startsWith('+')) continue;
+    for (const match of raw.matchAll(/(?:^|[^\w.])([A-Za-z_]\w*)[ \t]*\(/g)) called.add(match[1]);
+  }
+  const targets = new Map();
+  // Read the new side of each hunk so removed imports cannot supply a call's signature.
+  const source = lines.filter(line => !line.startsWith('-'))
+    .map(line => line.startsWith('@@') ? '@@' : normalizePatchLine(line))
+    .join('\n').replace(/#.*/g, '');
+  const imports = /^[ \t]*from[ \t]+([\w.]+)[ \t]+import[ \t]+(?:\(([\w\s,]*)\)|([^\n(]+))/gm;
+  for (const match of source.matchAll(imports)) {
+    const [, moduleName, multiline, single] = match;
+    for (const item of (multiline ?? single).split(',')) {
+      const [name, alias = name] = item.trim().split(/\s+as\s+/);
+      if (!called.has(alias)) continue;
+      if (!targets.has(moduleName)) targets.set(moduleName, new Set());
+      targets.get(moduleName).add(name);
+    }
+  }
+  return targets;
+}
+
 export function extractRepositoryContextSignals(files, { maxSearchSignals = 6, maxImports = 6 } = {}) {
   const roots = new Set(files.map(file => file.filename?.split('/')[0]).filter(Boolean));
   const imports = new Map();
   const signals = new Map();
   for (const file of files) {
     if (!file?.patch || !file.filename) continue;
-    for (const raw of file.patch.split('\n')) {
+    const lines = file.patch.split('\n');
+    const targets = /\.pyi?$/.test(file.filename) ? importedCallTargets(lines) : new Map();
+    for (const raw of lines) {
       const line = normalizePatchLine(raw);
       if (!line) continue;
       const imported = /^\s*(?:from\s+([A-Za-z_][\w.]*|\.+[\w.]*)\s+import|import\s+([A-Za-z_][\w.]*))/.exec(line);
       const moduleName = imported?.[1] || imported?.[2];
       for (const path of importPaths(moduleName, file.filename, roots)) {
-        const current = imports.get(path) || { path, origins: new Set(), terms: new Set() };
+        const current = imports.get(path) || { path, origins: new Set(), terms: new Set(), score: 120 };
+        const calls = targets.get(moduleName);
+        if (calls && !path.endsWith('/__init__.py')) {
+          current.score = Math.max(current.score, moduleName.startsWith('.') ? 135 : 130);
+        }
         current.origins.add(file.filename);
+        for (const name of calls || []) current.terms.add(name);
         current.terms.add(moduleName);
         imports.set(path, current);
       }
@@ -109,7 +140,7 @@ export function extractRepositoryContextSignals(files, { maxSearchSignals = 6, m
     ...ordered.filter(value => value.kind === 'config').slice(0, configLimit),
   ].sort((a, b) => b.score - a.score || b.name.length - a.name.length).slice(0, maxSearchSignals);
   return {
-    imports: [...imports.values()].slice(0, maxImports)
+    imports: [...imports.values()].sort((a, b) => b.score - a.score).slice(0, maxImports)
       .map(value => ({ ...value, origins: [...value.origins], terms: [...value.terms] })),
     signals: selected.map(value => ({ ...value, origins: [...value.origins] })),
   };
@@ -123,10 +154,19 @@ function decodeContent(data) {
 
 function excerptAround(content, terms, maxChars = 2600) {
   const lines = content.replace(/\r\n/g, '\n').split('\n');
-  let target = 0;
-  for (const term of terms) {
-    const found = lines.findIndex(line => line.includes(term));
-    if (found >= 0) { target = found; break; }
+  const definitions = [];
+  for (const [index, line] of lines.entries()) {
+    const match = /^\s*(?:async\s+def|def|class)\s+([A-Za-z_]\w*)\b/.exec(line);
+    if (match && terms.includes(match[1])) definitions.push(index);
+  }
+  // Center the window on related definitions when an import resolves to several helpers.
+  let target = definitions[Math.floor(definitions.length / 2)];
+  if (target === undefined) {
+    target = 0;
+    for (const term of terms) {
+      const found = lines.findIndex(line => line.includes(term));
+      if (found >= 0) { target = found; break; }
+    }
   }
   let start = Math.max(0, target - 18), end = Math.min(lines.length, target + 35);
   let rendered = lines.slice(start, end).map((line, index) => `${start + index + 1}: ${line}`).join('\n');
@@ -155,7 +195,7 @@ export async function buildPrRepositoryContext({ octokit, owner, repo, baseSha, 
     candidates.set(path, current);
   };
 
-  for (const imported of imports) addCandidate({ ...imported, kind: 'import', score: 120 });
+  for (const imported of imports) addCandidate({ ...imported, kind: 'import' });
   for (const signal of signals) {
     try {
       const { data } = await rateLimitedCodeSearch(octokit, { q: `${signal.name} repo:${owner}/${repo}`, per_page: 10 }, searchIntervalMs);
@@ -205,7 +245,7 @@ export function repositoryContextForBatch(batch, entries = [], { maxChars = 1200
   let result = '';
   for (const { entry } of ranked) {
     const section = `FILE: ${entry.filename}\nUNCHANGED BASE FILE EXCERPT\nSELECTED_BY: ${entry.kinds.join(',')}\n${entry.excerpt}\n`;
-    if (result.length + section.length > maxChars) continue;
+    if (result.length + (result ? 1 : 0) + section.length > maxChars) continue;
     result += `${result ? '\n' : ''}${section}`;
   }
   return result;

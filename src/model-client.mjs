@@ -108,7 +108,7 @@ export function createModelClient(
             const contextCodes = ['context_length_exceeded', 'context_window_exceeded', 'max_context_length_exceeded'];
             if (contextCodes.includes(details?.error?.code) || contextCodes.includes(details?.error?.type)) code = 'input_too_large';
           }
-          throw Object.assign(new Error(`Chat Completions API returned HTTP ${response.status}`), { status: response.status, ...(code ? { code } : {}) });
+          throw httpFailure(response, code);
         }
         const data = await response.json();
         const choice = data?.choices?.[0];
@@ -164,7 +164,7 @@ export function createModelClient(
       });
 
       if (!response.ok) {
-        throw Object.assign(new Error(`Anthropic Messages API returned HTTP ${response.status}`), { status: response.status });
+        throw httpFailure(response);
       }
 
       const data = await response.json();
@@ -182,6 +182,14 @@ export function createModelClient(
         .join("\n\n");
     },
   };
+}
+
+function httpFailure(response, code) {
+  const retryAfter = response.headers?.get('retry-after');
+  const retryAt = /^\d+$/.test(retryAfter) ? Date.now() + Number(retryAfter) * 1000 : Date.parse(retryAfter);
+  return Object.assign(new Error(`Model API returned HTTP ${response.status}`), {
+    status: response.status, code, retryAt: Number.isFinite(retryAt) ? retryAt : 0,
+  });
 }
 
 function compactMetadata(metadata) {

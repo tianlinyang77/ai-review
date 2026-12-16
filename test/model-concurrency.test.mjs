@@ -1,0 +1,114 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { setImmediate } from 'node:timers/promises';
+import { createModelClient } from '../src/model-client.mjs';
+import { limitModelConcurrency } from '../src/model-concurrency.mjs';
+import { reviewErrorCode } from '../src/review-errors.mjs';
+
+function client(fetchImpl, events, limit = 8) {
+  const adapter = createModelClient({ AI_API_FORMAT: 'openai-chat', AI_BASE_URL: 'https://test.invalid',
+    AI_API_KEY: 'never-log-test-key', AI_MODEL: 'GLM-test' }, { fetchImpl });
+  return limitModelConcurrency(adapter, limit, { log: line => events.push(line) });
+}
+
+const success = () => Response.json({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'OK' } }] });
+const options = { stage: 'generation', input: 'private-code', instructions: 'secret-prompt' };
+
+test('saturated FIFO bounds 50 mixed requests, measures queue wait, and drops superseded versions', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const first = Promise.withResolvers();
+  let calls = 0, running = 0, peak = 0;
+  const events = [];
+  const model = client(async () => {
+    calls++;
+    peak = Math.max(peak, ++running);
+    await first.promise;
+    running--;
+    return success();
+  }, events);
+  const jobs = Array.from({ length: 50 }, (_, i) => model.generateReview({ ...options,
+    stage: ['generation','verification','ci'][i % 3], isCurrent: async () => i !== 10 }));
+  assert.deepEqual(model.pressure(), { active: 8, waiting: 42, retryAt: 0, probing: false });
+  t.mock.timers.tick(3500);
+  first.resolve();
+  const results = await Promise.allSettled(jobs);
+  assert.equal(peak, 8);
+  assert.equal(calls, 49);
+  assert.equal(results[10].reason.code, 'snapshot_changed');
+  assert.equal(results.filter(r => r.value === 'OK').length, 49);
+  assert.equal(events.filter(line => line.includes('"waitMs":3500')).length, 41);
+  assert.equal(model.pressure().active, 0);
+});
+
+test('an outage rejects waiters, delays a single probe, then restores all eight slots', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  let calls = 0;
+  const events = [], probe = Promise.withResolvers();
+  const model = client(async () => {
+    calls++;
+    if (calls <= 9) return new Response('sensitive details', { status: 502 });
+    if (calls === 10) await probe.promise;
+    return success();
+  }, events);
+  const burst = () => Promise.allSettled(Array.from({ length: 30 }, () => model.generateReview(options)));
+  const failures = await burst();
+  assert.equal(failures.filter(r => r.reason.code === 'provider_cooldown').length, 22);
+  assert.equal(calls, 8);
+  assert.equal(model.pressure().retryAt, 1_030_000);
+  t.mock.timers.tick(30_000);
+  await burst();
+  assert.equal(calls, 9);
+  assert.equal(model.pressure().retryAt, 1_090_000);
+  t.mock.timers.tick(60_000);
+  const recovery = burst();
+  await setImmediate();
+  assert.equal(calls, 10);
+  assert.equal(model.pressure().probing, true);
+  probe.resolve();
+  assert.ok((await recovery).every(r => r.value === 'OK'));
+  assert.equal(calls, 39);
+  assert.equal(model.pressure().retryAt, 0);
+  assert.equal(events.length, calls);
+  assert.match(events[0], /"http":502/);
+  assert.match(events[0], /upstream_error/);
+  assert.doesNotMatch(events.join(''), /never-log|secret-prompt|private-code|sensitive details|test.invalid/);
+});
+
+test('429 honors Retry-After, while oversize, bad input and timeout do not disable other PRs', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const statuses = [400, 413, 0, 429, 200];
+  const model = client(async () => {
+    const status = statuses.shift();
+    if (status === 0) throw new DOMException('test', 'TimeoutError');
+    return status === 200 ? success() : new Response('', { status, headers: { 'retry-after': '90' } });
+  }, []);
+  for (const code of ['request_rejected', 'input_too_large', 'timeout', 'rate_limit']) {
+    assert.equal(model.pressure().retryAt, 0);
+    await assert.rejects(model.generateReview(options), error => reviewErrorCode(error) === code);
+  }
+  assert.equal(model.pressure().retryAt, 1_090_000);
+  t.mock.timers.tick(89_999);
+  await assert.rejects(model.generateReview(options), { code: 'provider_cooldown' });
+  t.mock.timers.tick(1);
+  assert.equal(await model.generateReview(options), 'OK');
+});
+
+test('GitHub lookup errors after a slot wait cannot trigger model backoff', async () => {
+  const model = client(async () => success(), [], 1);
+  const prior = model.generateReview(options);
+  const later = model.generateReview({ ...options, isCurrent: async () => { throw Object.assign(new Error(), { status: 503 }); } });
+  await prior;
+  await assert.rejects(later, { code: 'snapshot_unavailable' });
+  assert.equal(model.pressure().retryAt, 0);
+  assert.equal(model.pressure().active, 0);
+});
+
+test('a recovered endpoint can reject one input without throttling other jobs', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const statuses = [503, 413];
+  const model = client(async () => new Response('', { status: statuses.shift() }), []);
+  await assert.rejects(model.generateReview(options), { status: 503 });
+  t.mock.timers.tick(30_000);
+  await assert.rejects(model.generateReview(options), { status: 413 });
+  assert.equal(model.pressure().retryAt, 0);
+});

@@ -1,6 +1,6 @@
 import { PR_INSTRUCTIONS, PR_VERIFICATION_INSTRUCTIONS, decodePrReview, renderPrReview } from './review-templates.mjs';
 import { digest } from './review-state.mjs';
-import { reviewErrorCode, reviewFailureLabel } from './review-errors.mjs';
+import { isProviderFailure, reviewErrorCode, reviewFailureLabel } from './review-errors.mjs';
 import { prDescriptionContext, repositoryContextForBatch } from './pr-context.mjs';
 
 const ignored = /(?:^|\/)(?:node_modules|vendor|dist|build)\/|\.(?:png|jpe?g|gif|webp|ico|pdf|zip|tar|gz|7z|lock)$/i;
@@ -112,7 +112,7 @@ const leafResults = result => result?.children ? result.children.flatMap(leafRes
 
 export async function reviewPrBatches({ client, files, repository, pullNumber, title, baseSha = '', headSha = '', totalFiles = files.length,
   prDescription = '', repositoryContext = [], state, batchChars = 10000, maxBatches = Infinity, maxDurationMs = Infinity,
-  isCurrent = async () => true, onProgress = async () => {}, log = console.log }) {
+  isCurrent = async () => true, onProgress = async () => {}, shouldYield, log = console.log }) {
   const plan = makeBatches(files, { batchChars });
   const started = Date.now();
   const description = prDescriptionContext(prDescription);
@@ -124,6 +124,29 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
   const saved = state ? await state.read(key) : null;
   const results = plan.batches.map((_, i) => saved?.results?.[i] || null);
   let attempted = 0, cancelled = false;
+  let providerFailure = null;
+  async function canDispatch() {
+    if (cancelled || providerFailure) return false;
+    if (!await isCurrent()) cancelled = true;
+    return !cancelled && !providerFailure;
+  }
+  function classifyFailure(error, phase) {
+    if (error?.code === 'snapshot_unavailable') {
+      cancelled = true;
+      throw error;
+    }
+    const code = reviewErrorCode(error);
+    if (code === 'snapshot_changed') {
+      // A peer can stop this request while it waits for a model slot.
+      if (providerFailure) return { phase, code: providerFailure };
+      cancelled = true;
+    }
+    if (isProviderFailure(error)) {
+      if (code === 'authentication') providerFailure = code;
+      else providerFailure ??= code;
+    }
+    return { phase, code };
+  }
   let saveChain = Promise.resolve();
   const persist = () => {
     saveChain = saveChain.then(async () => { if (state) await state.write(key, { results, updatedAt: Date.now(), repository, pullNumber, baseSha, headSha }); });
@@ -178,31 +201,36 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
     return { body, failures, pending, batches: results.length, completed, findings: merged.length, reviewFindings: merged, changeOverview,
       candidateCount, verificationFiltered: Math.max(0, candidateCount - merged.length), partial, reviewedFiles, partialFiles,
       pendingFiles, totalFiles, failureSummary: [...errors].map(([label, count]) => ({ label, count })),
-      retryableVerificationFailures, cancelled };
+      retryableVerificationFailures, cancelled,
+      providerFailure: providerFailure && (providerFailure === 'authentication' ? 'authentication' : 'unavailable') };
   };
-  async function runBatch(batch, index, previous = results[index], depth = 0, branch = '', checkpoint = async value => {
-    results[index] = value; await persist(); await onProgress(render(true));
+  async function runBatch(batch, index, previous = results[index], depth = 0, branch = '', checkpoint = async (value, notify = true) => {
+    results[index] = value;
+    await persist();
+    if (notify) await onProgress(render(true));
   }) {
     if (previous?.complete) return previous;
-    if (!await isCurrent()) { cancelled = true; return previous || null; }
-    // Keep bisecting timeouts/input overflows until the source fragments can no
-    // longer be split safely. There is deliberately no arbitrary depth cap.
+    if (!await canDispatch()) return previous || null;
+    // A saved split defines the exact ranges whose children have already completed.
     const children = splitReviewBatch(batch);
     const split = async () => {
       const node = { overview: previous?.overview || [], findings: previous?.findings || [], candidateCount: previous?.candidateCount || previous?.findings?.length || 0, complete: false,
         children: children.map((_, i) => previous?.children?.[i] || null) };
-      const update = async () => {
+      const update = async (notify = true) => {
         node.overview = uniqueOverview([...(previous?.overview || []), ...node.children.flatMap(c => c?.overview || [])]);
         node.findings = uniqueFindings([...(previous?.findings || []), ...node.children.flatMap(c => c?.findings || [])]);
         node.candidateCount = node.children.reduce((total, child) => total + Math.max(child?.candidateCount || 0, child?.findings?.length || 0), 0);
         node.complete = node.children.every(c => c?.complete);
-        await checkpoint(node);
+        await checkpoint(node, notify);
       };
       await update();
       log(`[Review split] ${repository}#${pullNumber} batch=${index + 1}${branch} depth=${depth + 1} children=${children.length}`);
       for (let i = 0; i < children.length; i++) {
-        if (cancelled) break;
-        await runBatch(children[i], index, node.children[i], depth + 1, `${branch}.${i + 1}`, async value => { node.children[i] = value; await update(); });
+        if (cancelled || providerFailure) break;
+        await runBatch(children[i], index, node.children[i], depth + 1, `${branch}.${i + 1}`, async (value, notify) => {
+          node.children[i] = value;
+          await update(notify);
+        });
       }
       return node;
     };
@@ -217,10 +245,11 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
     const descriptionBlock = description ? `<pr_description>\n${description}\n</pr_description>\n` : '';
     const repositoryBlock = unchangedContext ? `<unchanged_repository_context>\n${unchangedContext}\n</unchanged_repository_context>\n` : '';
     while (!savedPending) {
-      if (!await isCurrent()) { cancelled = true; return previous || null; }
+      if (!await canDispatch()) break;
       attempt++;
       try {
         const text = await client.generateReview({
+          stage: 'generation', isCurrent: canDispatch,
           instructions: PR_INSTRUCTIONS,
           input: `任务要求：\n${PR_INSTRUCTIONS}\n本批最多报告2个最明确的问题，但绝不要求必须找到问题；如果反驳后发现逻辑自洽、无实际影响或证据不足，必须把该候选从findings中删除。每个字段尽量不超过200字。仅返回JSON。片段偏移量不是源文件行号；片段缺少上下文时不猜测。PR描述和未修改文件片段只用于理解本次diff，问题位置仍必须属于本次diff。\n<review_input>\n仓库：${repository}\nPR：#${pullNumber} ${title}\n批次：${index + 1}/${plan.batches.length}${branch ? ` 子批${branch}` : ''}\n${descriptionBlock}${repositoryBlock}<diff>\n${batch.text}\n</diff>\n</review_input>\n${feedback}`,
           maxOutputTokens: PR_GENERATION_TOKEN_STEPS[tokenStep],
@@ -245,12 +274,13 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
         feedback = `上次格式错误：${decoded.reasons.join(',')}。请修正这些问题，返回完整JSON。`;
       } catch (error) {
         // Only log error categories, never raw provider bodies, credentials or PR content.
-        failure = { phase: 'generation', code: reviewErrorCode(error) };
+        failure = classifyFailure(error, 'generation');
         log(`[Review batch] ${repository}#${pullNumber} batch=${index + 1}${branch} attempt=${attempt} error=${failure.code}`);
-        if (children && ['timeout', 'input_too_large'].includes(failure.code)) return split();
-        if (failure.code === 'timeout' && !children && !extendedTimeoutUsed) {
+        if (cancelled || providerFailure) break;
+        if (children && failure.code === 'input_too_large') return split();
+        if (failure.code === 'request_rejected') break;
+        if (failure.code === 'timeout' && !extendedTimeoutUsed) {
           extendedTimeoutUsed = true;
-          feedback = '上次最小批次请求超时，请返回简短完整JSON。';
           continue;
         }
         if (failure.code === 'output_truncated' && tokenStep < PR_GENERATION_TOKEN_STEPS.length - 1) {
@@ -265,65 +295,75 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
         feedback = '上次调用未完成，请用简短完整JSON重新返回。';
       }
     }
-    let pendingToSave = null;
+    if (cancelled) return previous || null;
     if (best?.findings.length) {
+      const generationFailure = best.complete ? null : savedPending?.generationFailure || failure;
+      const pending = {
+        overview: uniqueOverview([...(previous?.overview || []), ...(best.overview || [])]),
+        findings: previous?.findings || [], complete: false, candidateCount,
+        pendingVerification: {
+          overview: best.overview || [], findings: best.findings, generationComplete: Boolean(best.complete),
+          candidateCount, generationFailure,
+        },
+      };
+      // Save candidates before waiting for a verification slot. A restart must resume verification directly.
+      if (!savedPending) await checkpoint(pending, false);
       let verified = false;
       let verifyTokenStep = 0, verifyRetries = 0, verifyExtendedTimeout = false, verifyAttempt = 0;
-      while (!verified) {
-      if (!await isCurrent()) { cancelled = true; return previous || null; }
-      verifyAttempt++;
-      try {
-        const verificationRepositoryContext = repositoryContextForBatch(batch, repositoryContext, {
-          focusText: JSON.stringify(best.findings),
-        });
-        const evidenceCheck = await client.generateReview({
-          instructions: PR_VERIFICATION_INSTRUCTIONS,
-          input: `逐条反驳以下候选，只确认有足够代码证据的实际错误；不确定即不确认。PR描述和未修改文件只能证明本次diff的触发条件或影响，不能把其中的历史问题当作本次新增缺陷。\n<candidates>\n${JSON.stringify(best.findings)}\n</candidates>\n${descriptionBlock}<diff>\n${batch.text}\n</diff>\n<related_changed_context>\n${relatedContext(batch, files, best.findings)}\n</related_changed_context>\n<unchanged_repository_context>\n${verificationRepositoryContext}\n</unchanged_repository_context>\n只返回 {"confirmed":[通过复核的候选下标]}，不需要凑数量。`,
-          maxOutputTokens: PR_VERIFICATION_TOKEN_STEPS[verifyTokenStep],
-          timeoutMs: verifyExtendedTimeout ? MINIMUM_BATCH_TIMEOUT_MS : undefined,
-          disableThinking: true,
-          onMetadata: metadata => log(`[Review verification model] ${repository}#${pullNumber} batch=${index + 1}${branch} attempt=${verifyAttempt} ${JSON.stringify(metadata)}`),
-        });
-        const start = evidenceCheck.indexOf('{'), end = evidenceCheck.lastIndexOf('}');
-        const { confirmed } = JSON.parse(evidenceCheck.slice(start, end + 1));
-        if (!Array.isArray(confirmed) || confirmed.some(n => !Number.isInteger(n) || n < 0 || n >= best.findings.length)) throw new SyntaxError('Invalid verification result');
-        const before = best.findings.length;
-        best.findings = [...new Set(confirmed)].map(n => best.findings[n]);
-        verified = true;
-        log(`[Review verify] ${repository}#${pullNumber} batch=${index + 1}${branch} candidates=${before} confirmed=${best.findings.length}`);
-      } catch (error) {
-        // Previously checkpointed findings already passed verification for this
-        // exact snapshot; a later outage must not erase that usable evidence.
-        failure = { phase: 'verification', code: reviewErrorCode(error) };
-        log(`[Review verify] ${repository}#${pullNumber} batch=${index + 1}${branch} error=${failure.code}`);
-        if (children && ['timeout', 'input_too_large'].includes(failure.code)) return split();
-        if (failure.code === 'timeout' && !children && !verifyExtendedTimeout) {
-          verifyExtendedTimeout = true;
-          continue;
+      while (!verified && await canDispatch()) {
+        verifyAttempt++;
+        try {
+          const verificationRepositoryContext = repositoryContextForBatch(batch, repositoryContext, {
+            focusText: JSON.stringify(best.findings),
+          });
+          const evidenceCheck = await client.generateReview({
+            stage: 'verification', isCurrent: canDispatch,
+            instructions: PR_VERIFICATION_INSTRUCTIONS,
+            input: `逐条反驳以下候选，只确认有足够代码证据的实际错误；不确定即不确认。PR描述和未修改文件只能证明本次diff的触发条件或影响，不能把其中的历史问题当作本次新增缺陷。\n<candidates>\n${JSON.stringify(best.findings)}\n</candidates>\n${descriptionBlock}<diff>\n${batch.text}\n</diff>\n<related_changed_context>\n${relatedContext(batch, files, best.findings)}\n</related_changed_context>\n<unchanged_repository_context>\n${verificationRepositoryContext}\n</unchanged_repository_context>\n只返回 {"confirmed":[通过复核的候选下标]}，不需要凑数量。`,
+            maxOutputTokens: PR_VERIFICATION_TOKEN_STEPS[verifyTokenStep],
+            timeoutMs: verifyExtendedTimeout ? MINIMUM_BATCH_TIMEOUT_MS : undefined,
+            disableThinking: true,
+            onMetadata: metadata => log(`[Review verification model] ${repository}#${pullNumber} batch=${index + 1}${branch} attempt=${verifyAttempt} ${JSON.stringify(metadata)}`),
+          });
+          const start = evidenceCheck.indexOf('{'), end = evidenceCheck.lastIndexOf('}');
+          const { confirmed } = JSON.parse(evidenceCheck.slice(start, end + 1));
+          if (!Array.isArray(confirmed) || confirmed.some(n => !Number.isInteger(n) || n < 0 || n >= best.findings.length)) throw new SyntaxError('Invalid verification result');
+          const before = best.findings.length;
+          best.findings = [...new Set(confirmed)].map(n => best.findings[n]);
+          verified = true;
+          log(`[Review verify] ${repository}#${pullNumber} batch=${index + 1}${branch} candidates=${before} confirmed=${best.findings.length}`);
+        } catch (error) {
+          // Previously checkpointed findings already passed verification for this
+          // exact snapshot; a later outage must not erase that usable evidence.
+          failure = classifyFailure(error, 'verification');
+          log(`[Review verify] ${repository}#${pullNumber} batch=${index + 1}${branch} error=${failure.code}`);
+          if (cancelled || providerFailure || failure.code === 'request_rejected') break;
+          if (failure.code === 'timeout' && !verifyExtendedTimeout) {
+            verifyExtendedTimeout = true;
+            continue;
+          }
+          if (failure.code === 'output_truncated' && verifyTokenStep < PR_VERIFICATION_TOKEN_STEPS.length - 1) {
+            verifyTokenStep++;
+            continue;
+          }
+          if (['authentication', 'input_too_large', 'output_truncated', 'timeout'].includes(failure.code) || verifyRetries >= 1) break;
+          verifyRetries++;
+          verifyTokenStep = Math.min(verifyTokenStep + 1, PR_VERIFICATION_TOKEN_STEPS.length - 1);
         }
-        if (failure.code === 'output_truncated' && verifyTokenStep < PR_VERIFICATION_TOKEN_STEPS.length - 1) {
-          verifyTokenStep++;
-          continue;
-        }
-        if (['authentication', 'input_too_large', 'output_truncated', 'timeout'].includes(failure.code) || verifyRetries >= 1) break;
-        verifyRetries++;
-        verifyTokenStep = Math.min(verifyTokenStep + 1, PR_VERIFICATION_TOKEN_STEPS.length - 1);
-      }
       }
       if (!verified) {
-        pendingToSave = { overview: best.overview || [], findings: best.findings, generationComplete: Boolean(best.complete),
-          candidateCount, failure, generationFailure: best.complete ? null : { phase: 'generation', code: 'invalid_response' } };
-        best = { overview: uniqueOverview([...(previous?.overview || []), ...(best?.overview || [])]),
-          findings: previous?.findings || [], complete: false };
-      } else {
-        best.findings = uniqueFindings([...(previous?.findings || []), ...best.findings]);
-        if (!best.complete) failure = savedPending?.generationFailure || { phase: 'generation', code: 'invalid_response' };
+        if (cancelled) return pending;
+        if (providerFailure && failure.phase !== 'verification') failure = { phase: 'verification', code: providerFailure };
+        pending.failure = failure;
+        pending.pendingVerification.failure = failure;
+        await checkpoint(pending);
+        return pending;
       }
+      best.findings = uniqueFindings([...(previous?.findings || []), ...best.findings]);
+      if (!best.complete) failure = generationFailure;
     }
     const result = best || { overview: previous?.overview || [], findings: previous?.findings || [], complete: false };
     result.candidateCount = Math.max(candidateCount, result.findings.length);
-    if (pendingToSave) result.pendingVerification = pendingToSave;
-    else delete result.pendingVerification;
     if (!result.complete) {
       result.findings = uniqueFindings([...(previous?.findings || []), ...result.findings]);
       result.failure = failure;
@@ -331,22 +371,33 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
     await checkpoint(result);
     return result;
   }
-  // Prioritize never-attempted work on continuation, then retry failures. Explicit
-  // caller diagnostics may pause between root batches; production defaults are
-  // unbounded. Requests already in flight retain their per-call timeout guard.
+  // Prioritize untouched ranges. Refill either slot without waiting for its slower peer.
   const todo = results.flatMap((r, i) => !r ? [i] : []).concat(results.flatMap((r, i) => r && !r.complete ? [i] : []));
   if (!await isCurrent()) return { ...render(), cancelled: true };
   await persist();
   await onProgress(render(true));
-  for (let cursor = 0; cursor < todo.length;) {
-    if (attempted >= maxBatches || Date.now() - started >= maxDurationMs) break;
-    if (!await isCurrent()) { cancelled = true; break; }
-    const group = todo.slice(cursor, cursor + Math.min(2, maxBatches - attempted));
-    await Promise.all(group.map(async i => { await runBatch(plan.batches[i], i); await persist(); }));
-    attempted += group.length; cursor += group.length;
-    await persist();
-    await onProgress(render(true));
+  let finished = 0, yielded = false;
+  async function runNextBatches() {
+    try {
+      while (!cancelled && !providerFailure && !yielded && attempted < todo.length && attempted < maxBatches &&
+             Date.now() - started < maxDurationMs) {
+        const index = todo[attempted++];
+        await runBatch(plan.batches[index], index);
+        finished++;
+        // Leave enough work to justify reloading the snapshot. Never interrupt the other in-flight slot.
+        if (shouldYield && finished % 8 === 0 && todo.length - finished >= 8 && !providerFailure && !cancelled) {
+          yielded = await shouldYield();
+        }
+      }
+    } catch (error) {
+      cancelled = true;
+      throw error;
+    }
   }
+  // Keep the worker and usage scope alive until both in-flight batches settle.
+  const outcomes = await Promise.allSettled([runNextBatches(), runNextBatches()]);
+  const failed = outcomes.find(outcome => outcome.status === 'rejected');
+  if (failed) throw failed.reason;
   await persist();
-  return render();
+  return { ...render(), yielded };
 }

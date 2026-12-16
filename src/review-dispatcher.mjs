@@ -1,0 +1,63 @@
+import { hasReportedUsage } from './model-usage.mjs';
+import { providerRetryDecision, verificationRetryDecision } from './retry-policy.mjs';
+
+const isRecovery = job => job.kind === 'ci' && job.runConclusion === 'success';
+
+export function createReviewDispatcher({ queue, workers, meter, reviewPullRequest, reviewWorkflowRun, verificationRetry }) {
+  let busy = false, active = 0, recovering = false;
+  const pressure = meter.client.pressure;
+  const runtime = () => ({ activeWorkers: active, recoveryActive: recovering, modelPressure: pressure() });
+
+  const hasWaitingReview = async () => Boolean(await queue.next(Date.now(), job => !isRecovery(job) && !job.yieldedAt));
+
+  async function processJob(job) {
+    const scope = meter.createScope(job.usage);
+    let result;
+    try {
+      result = await scope.run(() => job.kind === 'ci' ? reviewWorkflowRun(job)
+        : reviewPullRequest(job, job.yieldedAt ? undefined : hasWaitingReview));
+    } catch (error) {
+      if (error.providerFailure) result = { providerFailure: error.providerFailure };
+      else {
+        console.error(`[Review queue] error=${error.name || 'Error'}`);
+        result = { status: 'paused', reason: 'worker_error' };
+      }
+    }
+    const { providerFailure, yielded, ...outcome } = result;
+    if (providerFailure) Object.assign(outcome, providerRetryDecision(job, providerFailure, pressure().retryAt));
+    else if (yielded) Object.assign(outcome, { status: 'queued', yieldedAt: Date.now(), reason: 'pr_yielded' });
+    else if (result.status === 'retry') Object.assign(outcome, verificationRetryDecision(job, verificationRetry));
+    const usage = scope.snapshot();
+    const { status, ...fields } = outcome;
+    const recorded = hasReportedUsage(usage) ? { usage } : {};
+    try { await queue.update(job, status, { ...fields, ...recorded }); }
+    catch (error) {
+      console.error(`[Review queue] write failed error=${error.name}`);
+      await queue.update(job, 'paused', { reason: 'worker_error', ...recorded });
+    }
+  }
+
+  async function dispatch() {
+    if (busy) return;
+    busy = true;
+    try {
+      while (true) {
+        const { retryAt } = pressure();
+        // During recovery admit only one normal job until a real model call succeeds.
+        const room = retryAt ? Date.now() >= retryAt && active === 0 : active < workers;
+        if (!room && recovering) break;
+        const job = await queue.claimNext(candidate => isRecovery(candidate) ? !recovering : room);
+        if (!job) break;
+        const recovery = isRecovery(job);
+        if (recovery) recovering = true;
+        else active++;
+        void processJob(job)
+          .catch(error => console.error(`[Review queue] write failed error=${error.name}`))
+          .finally(() => { if (recovery) recovering = false; else active--; });
+      }
+    } catch (error) {
+      console.error(`[Review queue dispatcher] error=${error.name || 'Error'}`);
+    } finally { busy = false; }
+  }
+  return { dispatch, runtime };
+}

@@ -1,0 +1,78 @@
+import { isProviderFailure, reviewErrorCode } from './review-errors.mjs';
+
+// PR generation, verification and CI share a single upstream in this process.
+// A probe is the next real request. Never spend tokens on synthetic health checks.
+export function limitModelConcurrency(client, limit = 2, { log = console.log } = {}) {
+  const waiting = [];
+  let active = 0, retryAt = 0, backoffMs = 0, probing = false;
+  const pressure = () => ({ active, waiting: waiting.length, retryAt, probing });
+
+  function recordFailure(error, code) {
+    error.providerFailure = code === 'authentication' ? 'authentication' : 'unavailable';
+    const now = Date.now();
+    // Concurrent in-flight failures from one outage count as one backoff step.
+    if (!retryAt || probing) backoffMs = Math.min(300_000, backoffMs * 2 || 30_000);
+    const delay = code === 'authentication' ? 300_000 : backoffMs;
+    retryAt = Math.max(retryAt, now + delay, error.retryAt || 0);
+  }
+
+  async function request(options, waitMs) {
+    const started = Date.now();
+    const event = { stage: options.stage, waitMs, active, waiting: waiting.length, code: 'ok' };
+    try {
+      const result = await client.generateReview(options);
+      if (probing) retryAt = backoffMs = 0;
+      return result;
+    } catch (error) {
+      event.code = reviewErrorCode(error);
+      if (Number.isInteger(error.status)) event.http = error.status;
+      if (isProviderFailure(error)) recordFailure(error, event.code);
+      // A live endpoint rejecting this particular input should not serialize unrelated jobs.
+      else if (probing && (event.http || error.code === 'incomplete_response')) retryAt = backoffMs = 0;
+      throw error;
+    } finally {
+      log('[Review transport] ' + JSON.stringify({ ...event, requestMs: Date.now() - started, retryAt }));
+    }
+  }
+
+  const cooldownError = () => Object.assign(new Error('Model cooling down'), {
+    code: 'provider_cooldown', providerFailure: 'unavailable',
+  });
+
+  function releaseWaiting() {
+    if (retryAt > Date.now()) {
+      for (const entry of waiting.splice(0)) entry.reject(cooldownError());
+      return;
+    }
+    while (waiting.length && active < (retryAt ? 1 : limit)) {
+      active++;
+      waiting.shift().resolve();
+    }
+  }
+
+  async function generateReview(options) {
+    const queuedAt = Date.now();
+    if (retryAt > queuedAt) throw cooldownError();
+    const queued = active >= (retryAt ? 1 : limit);
+    if (queued) await new Promise((resolve, reject) => waiting.push({ resolve, reject }));
+    else active++;
+    try {
+      const waitMs = Date.now() - queuedAt;
+      probing = Boolean(retryAt);
+      if (queued && options.isCurrent) {
+        let current;
+        try { current = await options.isCurrent(); }
+        catch { throw Object.assign(new Error('Snapshot unavailable'), { code: 'snapshot_unavailable' }); }
+        if (!current) throw Object.assign(new Error('Snapshot changed'), { code: 'snapshot_changed' });
+      }
+      if (retryAt > Date.now()) throw cooldownError();
+      return await request(options, waitMs);
+    } finally {
+      probing = false;
+      active--;
+      releaseWaiting();
+    }
+  }
+
+  return { ...client, generateReview, pressure };
+}
