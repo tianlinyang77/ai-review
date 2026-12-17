@@ -108,7 +108,13 @@ githubApp.webhooks.onError((error) => {
   console.error(`[Webhook] ${safeErrorMessage(error)}`);
 });
 
+const liveProgress = new Map();
 async function reviewPullRequest(job, shouldYield) {
+  try { return await runPullRequest(job, shouldYield); }
+  finally { liveProgress.delete(job.id); }
+}
+
+async function runPullRequest(job, shouldYield) {
   const { repository, pullNumber } = job;
   if (allowedRepositories.size && !allowedRepositories.has(repository.toLowerCase())) return { status: 'skipped' };
   const [owner, repo] = repository.split('/');
@@ -163,6 +169,8 @@ async function reviewPullRequest(job, shouldYield) {
     batchChars: positiveInteger(process.env.AI_REVIEW_BATCH_CHARS, 10000),
     isCurrent, shouldYield,
     onProgress: async progress => {
+      const { batches, completed, findings, failures } = progress;
+      liveProgress.set(job.id, { batches, completed, findings, failures });
       if (Date.now() - lastPublished < 60000 || !await isCurrent()) return;
       await upsertProgressComment({ octokit, owner, repo, pullNumber, headSha: currentPr.head.sha, botLogin, body: progress.body });
       lastPublished = Date.now();
@@ -282,7 +290,7 @@ const server = http.createServer(async (request, response) => {
     }
     try {
       // Share a single full history scan among concurrent authorized viewers.
-      dashboardRead ??= createDashboardSnapshot({ queue: reviewQueue, ...dispatcher.runtime(),
+      dashboardRead ??= createDashboardSnapshot({ queue: reviewQueue, liveProgress, ...dispatcher.runtime(),
         queueWorkers: queueWorkerConcurrency, modelConcurrency, model: modelClient.model,
         apiFormat: modelClient.format, modelConfigured }).finally(() => { dashboardRead = undefined; });
       const snapshot = await dashboardRead;

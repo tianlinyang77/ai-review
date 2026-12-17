@@ -1,0 +1,159 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { createDashboardSnapshot, dashboardAuthorized, loadDashboardAssets } from '../src/dashboard.mjs';
+import { ReviewQueue } from '../src/review-state.mjs';
+
+const now = Date.parse('2026-03-02T06:34:56.000Z');
+const hour = 3_600_000;
+const day = 24 * hour;
+
+test('the production console and its assets load on both routes without bypassing authentication', async () => {
+  const assets = await loadDashboardAssets();
+  const html = assets.get('/').body.toString();
+  assert.equal(html, assets.get('/next/').body.toString());
+  assert.doesNotMatch(html, /data-preview/);
+  assert.match(html, /累计暂停记录/);
+  assert.ok(assets.has('/legacy/'));
+  for (const [, url] of html.matchAll(/(?:href|src)="(\/next\/[^"]+)"/g)) assert.ok(assets.has(url), url);
+  const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
+  assert.equal(ids.length, new Set(ids).size);
+  assert.equal(dashboardAuthorized({ headers: {} }, 'fixture'), false);
+  assert.equal(dashboardAuthorized({ headers: { authorization: 'Bearer fixture' } }, 'fixture'), true);
+});
+
+async function fixture(t, rows) {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'review-dashboard-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const queue = new ReviewQueue(directory);
+  for (const [index, row] of rows.entries()) await queue.store.write(index, row);
+  return queue;
+}
+
+test('empty windows include every rolling bucket and the current Shanghai month', async t => {
+  const queue = await fixture(t, []);
+  const { activity, activeJobs, generatedAt } = await createDashboardSnapshot({ queue, now });
+  assert.deepEqual(activeJobs, []);
+  for (const [name, count, width] of [['last24h', 24, hour], ['last7d', 7, day], ['last30d', 30, day]]) {
+    const { buckets } = activity[name];
+    assert.equal(buckets.length, count);
+    assert.equal(buckets.at(-1).endAt, generatedAt);
+    for (const [i, bucket] of buckets.entries()) {
+      assert.equal(Date.parse(bucket.endAt) - Date.parse(bucket.startAt), width);
+      if (i) assert.equal(buckets[i - 1].endAt, bucket.startAt);
+    }
+  }
+  assert.deepEqual(activity.all.buckets, [{
+    startAt: '2026-02-28T16:00:00.000Z', endAt: generatedAt,
+    received: 0, pr: 0, ci: 0, done: 0, findings: 0, paused: 0,
+    requests: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0,
+  }]);
+});
+
+test('the active list is independent of the newest 50 jobs and orders queued jobs by creation', async t => {
+  const queue = await fixture(t, [
+    ...Array.from({ length: 50 }, () => ({ status: 'skipped', createdAt: now })),
+    { status: 'queued', kind: 'ci', runId: 8, createdAt: now - hour },
+    { status: 'queued', pullNumber: 7, createdAt: now - day, updatedAt: now - 1000,
+      notBefore: now + hour, reason: 'provider_retry_scheduled' },
+    { status: 'running', pullNumber: 6, createdAt: now - 2000 },
+    { status: 'paused', createdAt: now - day },
+  ]);
+  const entries = t.mock.method(queue.store, 'entries');
+  const { jobs, activeJobs, attentionJobs } = await createDashboardSnapshot({ queue, now });
+  assert.equal(entries.mock.callCount(), 1);
+  assert.equal(jobs.length, 50);
+  assert.ok(jobs.every(job => job.status === 'skipped'));
+  assert.equal(attentionJobs.length, 1);
+  assert.deepEqual(activeJobs.map(job => job.reference), ['PR #6', 'PR #7', 'Run 8']);
+  assert.equal(activeJobs[0].retryAt, null);
+  assert.equal(activeJobs[1].retryAt, '2026-03-02T07:34:56.000Z');
+  assert.equal(activeJobs[1].elapsedSeconds, 86400);
+  assert.equal(activeJobs[1].ageSeconds, 1);
+});
+
+test('live progress only overrides running PRs in public views without mutating jobs or exposing IDs', async t => {
+  const rows = [
+    { id: 'private-id-a', kind: 'pr', status: 'running', pullNumber: 1, createdAt: now },
+    { id: 'private-id-b', kind: 'ci', status: 'running', runId: 2, createdAt: now - 1 },
+    { id: 'private-id-c', kind: 'pr', status: 'queued', pullNumber: 3, createdAt: now - 2 },
+    { id: 'private-id-d', kind: 'pr', status: 'done', pullNumber: 4, createdAt: now - 3 },
+  ].map(row => ({ ...row, summary: { batches: 3, completed: 1 } }));
+  const queue = await fixture(t, rows);
+  const entries = t.mock.method(queue.store, 'entries');
+  const live = { batches: 6, completed: 4, failures: 1, findings: 2 };
+  const liveProgress = new Map(rows.map(row => [row.id, live]));
+  const snapshot = await createDashboardSnapshot({ queue, now, liveProgress });
+  const expected = { completed: 4, total: 6, failures: 1, findings: 2 };
+  for (const list of [snapshot.activeJobs, snapshot.jobs]) {
+    assert.deepEqual(list.find(job => job.reference === 'PR #1').progress, expected);
+    assert.ok(list.filter(job => job.reference !== 'PR #1').every(job => job.progress.completed === 1));
+  }
+  assert.deepEqual(await entries.mock.calls[0].result, rows);
+  assert.doesNotMatch(JSON.stringify(snapshot), /private-id/);
+});
+
+test('arrivals use creation time while completions, paused jobs and metering use update time', async t => {
+  const usage = { requests: 2, inputTokens: 7, outputTokens: 4, reasoningTokens: 3, totalTokens: 11 };
+  const queue = await fixture(t, [
+    { repository: 'org/a', status: 'done', createdAt: now - 30 * day - 1, updatedAt: now - day,
+      summary: { findings: 4 }, usage },
+    { repository: 'org/b', kind: 'ci', status: 'done', createdAt: now - day, updatedAt: now - 23 * hour,
+      summary: { findings: 99 }, usage },
+    { repository: 'org/c', status: 'paused', createdAt: now - 7 * day, updatedAt: now - hour,
+      summary: { findings: 99 }, usage },
+    { repository: 'org/b', status: 'skipped', createdAt: now - 30 * day, updatedAt: now },
+    { repository: 'org/b', kind: 'ci', status: 'stale', createdAt: now - 1000, updatedAt: now },
+    { repository: 'org/d', status: 'done', createdAt: now, summary: { findings: 1 },
+      usage: { requests: 0, totalTokens: 1000 } },
+    { repository: 'org/e', status: 'done', createdAt: now - 1, updatedAt: now + 1, usage },
+    { repository: 'org/f', kind: 'ci', status: 'done', createdAt: now + 1, usage },
+    { repository: 'org/g', status: 'done', createdAt: now - 7 * day - 1, usage },
+    { repository: 'org/h', status: 'paused', createdAt: now - 30 * day - 1, usage },
+  ]);
+  const snapshot = await createDashboardSnapshot({ queue, now });
+  const { activity, totals, rankings } = snapshot;
+  assert.equal(totals.completed24h, 3);
+  const { buckets, ...today } = activity.last24h;
+  assert.deepEqual(today, {
+    received: 4, pr: 2, ci: 2, repositories: 3, done: 3, donePr: 2, doneCi: 1, findings: 5, paused: 1,
+  });
+  assert.equal(buckets[0].ci, 1);
+  assert.equal(buckets[0].findings, 4);
+  assert.equal(buckets[1].done, 1);
+  assert.equal(buckets.at(-1).paused, 1);
+  assert.equal(buckets.at(-1).findings, 1);
+  assert.deepEqual(snapshot.usage.windows.last24h, {
+    jobs: 3, requests: 6, inputTokens: 21, outputTokens: 12, reasoningTokens: 9, totalTokens: 33,
+  });
+  assert.equal(snapshot.usage.daily.days, 30);
+  assert.equal(rankings.tokenUsage.trackedJobs, 3);
+  assert.equal(rankings.activeRepositories.length, 4);
+  for (const [name, received, done, paused, requests] of [
+    ['last24h', 4, 3, 1, 6], ['last7d', 5, 3, 1, 6], ['last30d', 7, 4, 1, 8], ['all', 9, 4, 2, 10],
+  ]) {
+    const period = activity[name];
+    const metering = name === 'all' ? snapshot.usage : snapshot.usage.windows[name];
+    assert.deepEqual([period.received, period.done, period.paused, metering.requests], [received, done, paused, requests]);
+    for (const field of ['received', 'pr', 'ci', 'done', 'findings', 'paused', 'requests', 'inputTokens', 'outputTokens', 'totalTokens']) {
+      const sum = period.buckets.reduce((total, bucket) => total + bucket[field], 0);
+      assert.equal(sum, period[field] ?? metering[field], `${name}.${field}`);
+    }
+  }
+});
+
+test('monthly buckets respect Shanghai midnight across a year boundary and keep empty months', async t => {
+  const queue = await fixture(t, [
+    { status: 'done', createdAt: Date.parse('2025-12-31T15:59:59.999Z'), updatedAt: Date.parse('2025-12-31T16:00:00.000Z') },
+    { status: 'queued', createdAt: now },
+  ]);
+  const { activity } = await createDashboardSnapshot({ queue, now });
+  assert.deepEqual(activity.all.buckets.map(b => [b.startAt, b.received, b.done]), [
+    ['2025-11-30T16:00:00.000Z', 1, 0],
+    ['2025-12-31T16:00:00.000Z', 0, 1],
+    ['2026-01-31T16:00:00.000Z', 0, 0],
+    ['2026-02-28T16:00:00.000Z', 1, 0],
+  ]);
+});
