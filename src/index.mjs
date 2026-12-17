@@ -17,6 +17,7 @@ import { ReviewState, ReviewQueue, limitModelConcurrency, stateDirectory } from 
 import { createModelUsageMeter } from './model-usage.mjs';
 import { createDashboardSnapshot, dashboardAuthorized, dashboardHeaders, loadDashboardAssets } from './dashboard.mjs';
 import { createReviewDispatcher } from './review-dispatcher.mjs';
+import { createActiveReviews } from './active-reviews.mjs';
 
 const requiredEnvironment = [
   "GITHUB_APP_ID",
@@ -61,6 +62,8 @@ const dashboardAssets = await loadDashboardAssets();
 
 const reviewState = new ReviewState();
 const reviewQueue = new ReviewQueue();
+const activeReviews = createActiveReviews();
+const initialTimeoutMs = positiveInteger(process.env.AI_PR_INITIAL_TIMEOUT_MS);
 const ciState = new ReviewState(path.join(stateDirectory(), 'ci'));
 const ciBackfeedState = new ReviewState(path.join(stateDirectory(), 'ci-backfeed'));
 await reviewQueue.recover();
@@ -101,6 +104,8 @@ githubApp.webhooks.on(
 
     await reviewQueue.enqueue({ repository: payload.repository.full_name, pullNumber: pullRequest.number,
       headSha: pullRequest.head.sha, installationId: payload.installation.id });
+    void activeReviews.refresh(payload.repository.full_name, pullRequest.number, pullRequest.head.sha)
+      .catch(() => console.warn('[Review] unable to verify superseded head'));
   },
 );
 
@@ -111,7 +116,10 @@ githubApp.webhooks.onError((error) => {
 const liveProgress = new Map();
 async function reviewPullRequest(job, shouldYield) {
   try { return await runPullRequest(job, shouldYield); }
-  finally { liveProgress.delete(job.id); }
+  finally {
+    liveProgress.delete(job.id);
+    activeReviews.untrack(job);
+  }
 }
 
 async function runPullRequest(job, shouldYield) {
@@ -163,7 +171,9 @@ async function runPullRequest(job, shouldYield) {
     return latest.state === 'open' && !latest.draft && latest.head.sha === currentPr.head.sha && latest.base.sha === currentPr.base.sha;
   };
   let lastPublished = 0;
-  const result = await reviewPrBatches({ client: modelClient, files, repository, pullNumber, title: currentPr.title,
+  const signal = activeReviews.track(job, isCurrent);
+  const client = { ...modelClient, generateReview: options => modelClient.generateReview({ ...options, signal }) };
+  const result = await reviewPrBatches({ client, initialTimeoutMs, files, repository, pullNumber, title: currentPr.title,
     prDescription: currentPr.body || '', repositoryContext,
     headSha: currentPr.head.sha, baseSha: currentPr.base.sha, totalFiles: currentPr.changed_files, state: reviewState,
     batchChars: positiveInteger(process.env.AI_REVIEW_BATCH_CHARS, 10000),

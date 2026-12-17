@@ -40,8 +40,17 @@ export function createModelUsageMeter(client) {
       return client.generateReview({
         ...options,
         onMetadata(metadata) {
-          if (current) recordUsage(current, metadata);
+          if (current) recordUsage(current.usage, metadata);
           originalMetadata?.(metadata);
+        },
+        onTransport(measurement) {
+          if (current) {
+            const { timing } = current;
+            timing.modelWaitMs = addCount(timing.modelWaitMs, measurement.waitMs);
+            timing.modelRequests = addCount(timing.modelRequests, 1);
+            if (measurement.timedOut) timing.modelTimeouts = addCount(timing.modelTimeouts, 1);
+          }
+          options.onTransport?.(measurement);
         },
       });
     },
@@ -49,11 +58,17 @@ export function createModelUsageMeter(client) {
 
   return {
     client: meteredClient,
-    createScope(previousUsage) {
+    createScope(previousUsage, previousTiming) {
       const usage = normalizedUsage(previousUsage);
+      const timing = {
+        modelWaitMs: tokenCount(previousTiming?.modelWaitMs),
+        modelRequests: tokenCount(previousTiming?.modelRequests),
+        modelTimeouts: tokenCount(previousTiming?.modelTimeouts),
+      };
       return {
-        run(task) { return usageContext.run(usage, task); },
+        run(task) { return usageContext.run({ usage, timing }, task); },
         snapshot() { return { ...usage }; },
+        timing() { return { ...timing }; },
       };
     },
   };

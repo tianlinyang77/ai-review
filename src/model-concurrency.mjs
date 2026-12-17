@@ -1,11 +1,33 @@
 import { isProviderFailure, reviewErrorCode } from './review-errors.mjs';
 
+const modelWindowMs = 60 * 60 * 1000;
+
 // PR generation, verification and CI share a single upstream in this process.
 // A probe is the next real request. Never spend tokens on synthetic health checks.
 export function limitModelConcurrency(client, limit = 2, { log = console.log } = {}) {
   const waiting = [];
+  const observingSince = Date.now();
+  const completed = [];
   let active = 0, retryAt = 0, backoffMs = 0, probing = false;
   const pressure = () => ({ active, waiting: waiting.length, retryAt, probing });
+
+  function expireRequests(now) {
+    let expired = 0;
+    while (expired < completed.length && completed[expired].finishedAt <= now - modelWindowMs) expired++;
+    if (expired) completed.splice(0, expired);
+  }
+
+  function modelStats() {
+    const now = Date.now();
+    expireRequests(now);
+    const waits = completed.map(item => item.waitMs).sort((a, b) => a - b);
+    return {
+      modelRequests: completed.length,
+      modelTimeouts: completed.filter(item => item.timedOut).length,
+      p90ModelWaitSeconds: waits.length ? waits[Math.ceil(waits.length * 0.9) - 1] / 1000 : null,
+      modelWindowSeconds: Math.floor(Math.min(modelWindowMs, now - observingSince) / 1000),
+    };
+  }
 
   function recordFailure(error, code) {
     error.providerFailure = code === 'authentication' ? 'authentication' : 'unavailable';
@@ -16,7 +38,7 @@ export function limitModelConcurrency(client, limit = 2, { log = console.log } =
     retryAt = Math.max(retryAt, now + delay, error.retryAt || 0);
   }
 
-  async function request(options, waitMs) {
+  async function request({ onTransport, ...options }, waitMs) {
     const started = Date.now();
     const event = { stage: options.stage, waitMs, active, waiting: waiting.length, code: 'ok' };
     try {
@@ -31,7 +53,12 @@ export function limitModelConcurrency(client, limit = 2, { log = console.log } =
       else if (probing && (event.http || error.code === 'incomplete_response')) retryAt = backoffMs = 0;
       throw error;
     } finally {
-      log('[Review transport] ' + JSON.stringify({ ...event, requestMs: Date.now() - started, retryAt }));
+      const finishedAt = Date.now();
+      const measurement = { waitMs, timedOut: event.code === 'timeout' };
+      expireRequests(finishedAt);
+      completed.push({ finishedAt, ...measurement });
+      onTransport?.(measurement);
+      log('[Review transport] ' + JSON.stringify({ ...event, requestMs: finishedAt - started, retryAt }));
     }
   }
 
@@ -74,5 +101,5 @@ export function limitModelConcurrency(client, limit = 2, { log = console.log } =
     }
   }
 
-  return { ...client, generateReview, pressure };
+  return { ...client, generateReview, pressure, modelStats };
 }

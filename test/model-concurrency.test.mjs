@@ -3,6 +3,7 @@ import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { createModelClient } from '../src/model-client.mjs';
 import { limitModelConcurrency } from '../src/model-concurrency.mjs';
+import { createModelUsageMeter } from '../src/model-usage.mjs';
 import { reviewErrorCode } from '../src/review-errors.mjs';
 
 function client(fetchImpl, events, limit = 8) {
@@ -38,6 +39,9 @@ test('saturated FIFO bounds 50 mixed requests, measures queue wait, and drops su
   assert.equal(results.filter(r => r.value === 'OK').length, 49);
   assert.equal(events.filter(line => line.includes('"waitMs":3500')).length, 41);
   assert.equal(model.pressure().active, 0);
+  assert.deepEqual(model.modelStats(), {
+    modelRequests: 49, modelTimeouts: 0, p90ModelWaitSeconds: 3.5, modelWindowSeconds: 3,
+  });
 });
 
 test('an outage rejects waiters, delays a single probe, then restores all eight slots', async t => {
@@ -54,6 +58,7 @@ test('an outage rejects waiters, delays a single probe, then restores all eight 
   const failures = await burst();
   assert.equal(failures.filter(r => r.reason.code === 'provider_cooldown').length, 22);
   assert.equal(calls, 8);
+  assert.equal(model.modelStats().modelRequests, 8);
   assert.equal(model.pressure().retryAt, 1_030_000);
   t.mock.timers.tick(30_000);
   await burst();
@@ -91,6 +96,71 @@ test('429 honors Retry-After, while oversize, bad input and timeout do not disab
   await assert.rejects(model.generateReview(options), { code: 'provider_cooldown' });
   t.mock.timers.tick(1);
   assert.equal(await model.generateReview(options), 'OK');
+  assert.deepEqual(model.modelStats(), {
+    modelRequests: 5, modelTimeouts: 1, p90ModelWaitSeconds: 0, modelWindowSeconds: 90,
+  });
+  t.mock.timers.tick(3_510_000);
+  assert.deepEqual(model.modelStats(), {
+    modelRequests: 1, modelTimeouts: 0, p90ModelWaitSeconds: 0, modelWindowSeconds: 3600,
+  });
+  t.mock.timers.tick(90_000);
+  assert.deepEqual(model.modelStats(), {
+    modelRequests: 0, modelTimeouts: 0, p90ModelWaitSeconds: null, modelWindowSeconds: 3600,
+  });
+});
+
+test('P90 uses the nearest rank of completed slot waits, excluding time spent running the request', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const start = Promise.withResolvers();
+  const model = client(async () => {
+    await start.promise;
+    t.mock.timers.tick(1000);
+    return success();
+  }, [], 1);
+  const requests = Array.from({ length: 10 }, () => model.generateReview(options));
+  assert.deepEqual(model.modelStats(), {
+    modelRequests: 0, modelTimeouts: 0, p90ModelWaitSeconds: null, modelWindowSeconds: 0,
+  });
+  start.resolve();
+  await Promise.all(requests);
+  assert.deepEqual(model.modelStats(), {
+    modelRequests: 10, modelTimeouts: 0, p90ModelWaitSeconds: 8, modelWindowSeconds: 10,
+  });
+});
+
+test('concurrent scopes keep retry timing independent of token metadata and one another', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const first = Promise.withResolvers();
+  let calls = 0;
+  const meter = createModelUsageMeter(client(async () => {
+    if (++calls === 1) await first.promise;
+    else throw new DOMException('test', 'TimeoutError');
+    return Response.json({
+      choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'OK' } }],
+      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+    });
+  }, [], 1));
+  const prior = { modelWaitMs: 70, modelRequests: 4, modelTimeouts: 1 };
+  const pr = meter.createScope();
+  const ci = meter.createScope({ requests: 2, totalTokens: 8 }, prior);
+  const measurements = [];
+  const running = pr.run(() => meter.client.generateReview(options));
+  const waiting = ci.run(() => meter.client.generateReview({
+    ...options, stage: 'ci', onTransport: event => measurements.push(event),
+  }));
+  t.mock.timers.tick(1350);
+  assert.deepEqual(ci.timing(), prior);
+  first.resolve();
+  assert.equal(await running, 'OK');
+  await assert.rejects(waiting, { name: 'TimeoutError' });
+  assert.deepEqual(measurements, [{ waitMs: 1350, timedOut: true }]);
+  assert.deepEqual(pr.timing(), { modelWaitMs: 0, modelRequests: 1, modelTimeouts: 0 });
+  assert.deepEqual(ci.timing(), { modelWaitMs: 1420, modelRequests: 5, modelTimeouts: 2 });
+  assert.deepEqual(pr.snapshot(), { requests: 1, inputTokens: 10, outputTokens: 5, reasoningTokens: 0, totalTokens: 15 });
+  assert.deepEqual(ci.snapshot(), { requests: 2, inputTokens: 0, outputTokens: 0, reasoningTokens: 0, totalTokens: 8 });
+  assert.deepEqual(meter.client.modelStats(), {
+    modelRequests: 2, modelTimeouts: 1, p90ModelWaitSeconds: 1.35, modelWindowSeconds: 1,
+  });
 });
 
 test('GitHub lookup errors after a slot wait cannot trigger model backoff', async () => {

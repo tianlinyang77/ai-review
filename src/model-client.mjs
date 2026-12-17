@@ -68,14 +68,19 @@ export function createModelClient(
       format,
       insecureHttp,
       model,
-      async generateReview({ instructions, input, maxOutputTokens, onMetadata, timeoutMs }) {
+      async generateReview({ instructions, input, maxOutputTokens, onMetadata, timeoutMs, signal }) {
         const response = await client.responses.create({
           model,
           store: false,
           max_output_tokens: maxOutputTokens,
           instructions,
           input,
-        }, { timeout: positiveInteger(timeoutMs, configuredTimeoutMs) });
+        }, { timeout: positiveInteger(timeoutMs, configuredTimeoutMs), signal }).catch(error => {
+          // The SDK replaces the caller's abort reason with APIUserAbortError.
+          signal?.throwIfAborted();
+          if (error instanceof OpenAI.APIConnectionTimeoutError) error.code = 'ETIMEDOUT';
+          throw error;
+        });
         onMetadata?.(compactMetadata({ status: response.status,
           inputTokens: response.usage?.input_tokens,
           outputTokens: response.usage?.output_tokens,
@@ -90,14 +95,14 @@ export function createModelClient(
     const configuredTimeoutMs = positiveInteger(environment.AI_API_TIMEOUT_MS, DEFAULT_TIMEOUT_MS);
     return {
       configured, format, insecureHttp, model,
-      async generateReview({ instructions, input, maxOutputTokens, onMetadata, disableThinking = false, timeoutMs }) {
+      async generateReview({ instructions, input, maxOutputTokens, onMetadata, disableThinking = false, timeoutMs, signal }) {
         const response = await fetchImpl(endpoint, {
           method: 'POST',
           headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
           body: JSON.stringify({ model, stream: false, max_tokens: maxOutputTokens,
             ...(disableThinking && /^glm-/i.test(model) ? { thinking: { type: 'disabled' } } : {}),
             messages: [{ role: 'system', content: instructions }, { role: 'user', content: input }] }),
-          signal: AbortSignal.timeout(positiveInteger(timeoutMs, configuredTimeoutMs)),
+          signal: requestSignal(positiveInteger(timeoutMs, configuredTimeoutMs), signal),
         });
         if (!response.ok) {
           // Inspect only explicit context-limit codes, never surface provider
@@ -144,7 +149,7 @@ export function createModelClient(
     format,
     insecureHttp,
     model,
-    async generateReview({ instructions, input, maxOutputTokens, onMetadata, disableThinking = false, timeoutMs: requestTimeoutMs }) {
+    async generateReview({ instructions, input, maxOutputTokens, onMetadata, disableThinking = false, timeoutMs: requestTimeoutMs, signal }) {
       const response = await fetchImpl(messagesUrl, {
         method: "POST",
         headers: {
@@ -160,7 +165,7 @@ export function createModelClient(
           messages: [{ role: "user", content: input }],
           ...(disableThinking ? { thinking: { type: "disabled" } } : {}),
         }),
-        signal: AbortSignal.timeout(positiveInteger(requestTimeoutMs, timeoutMs)),
+        signal: requestSignal(positiveInteger(requestTimeoutMs, timeoutMs), signal),
       });
 
       if (!response.ok) {
@@ -182,6 +187,11 @@ export function createModelClient(
         .join("\n\n");
     },
   };
+}
+
+function requestSignal(timeoutMs, signal) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([timeout, signal]) : timeout;
 }
 
 function httpFailure(response, code) {

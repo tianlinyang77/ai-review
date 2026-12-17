@@ -112,7 +112,7 @@ const leafResults = result => result?.children ? result.children.flatMap(leafRes
 
 export async function reviewPrBatches({ client, files, repository, pullNumber, title, baseSha = '', headSha = '', totalFiles = files.length,
   prDescription = '', repositoryContext = [], state, batchChars = 10000, maxBatches = Infinity, maxDurationMs = Infinity,
-  isCurrent = async () => true, onProgress = async () => {}, shouldYield, log = console.log }) {
+  isCurrent = async () => true, onProgress = async () => {}, shouldYield, initialTimeoutMs, log = console.log }) {
   const plan = makeBatches(files, { batchChars });
   const started = Date.now();
   const description = prDescriptionContext(prDescription);
@@ -253,7 +253,7 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
           instructions: PR_INSTRUCTIONS,
           input: `任务要求：\n${PR_INSTRUCTIONS}\n本批最多报告2个最明确的问题，但绝不要求必须找到问题；如果反驳后发现逻辑自洽、无实际影响或证据不足，必须把该候选从findings中删除。每个字段尽量不超过200字。仅返回JSON。片段偏移量不是源文件行号；片段缺少上下文时不猜测。PR描述和未修改文件片段只用于理解本次diff，问题位置仍必须属于本次diff。\n<review_input>\n仓库：${repository}\nPR：#${pullNumber} ${title}\n批次：${index + 1}/${plan.batches.length}${branch ? ` 子批${branch}` : ''}\n${descriptionBlock}${repositoryBlock}<diff>\n${batch.text}\n</diff>\n</review_input>\n${feedback}`,
           maxOutputTokens: PR_GENERATION_TOKEN_STEPS[tokenStep],
-          timeoutMs: extendedTimeoutUsed ? MINIMUM_BATCH_TIMEOUT_MS : undefined,
+          timeoutMs: extendedTimeoutUsed ? MINIMUM_BATCH_TIMEOUT_MS : initialTimeoutMs,
           disableThinking: true,
           onMetadata: metadata => log(`[Review model] ${repository}#${pullNumber} batch=${index + 1}${branch} attempt=${attempt} ${JSON.stringify(metadata)}`),
         });
@@ -321,7 +321,7 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
             instructions: PR_VERIFICATION_INSTRUCTIONS,
             input: `逐条反驳以下候选，只确认有足够代码证据的实际错误；不确定即不确认。PR描述和未修改文件只能证明本次diff的触发条件或影响，不能把其中的历史问题当作本次新增缺陷。\n<candidates>\n${JSON.stringify(best.findings)}\n</candidates>\n${descriptionBlock}<diff>\n${batch.text}\n</diff>\n<related_changed_context>\n${relatedContext(batch, files, best.findings)}\n</related_changed_context>\n<unchanged_repository_context>\n${verificationRepositoryContext}\n</unchanged_repository_context>\n只返回 {"confirmed":[通过复核的候选下标]}，不需要凑数量。`,
             maxOutputTokens: PR_VERIFICATION_TOKEN_STEPS[verifyTokenStep],
-            timeoutMs: verifyExtendedTimeout ? MINIMUM_BATCH_TIMEOUT_MS : undefined,
+            timeoutMs: verifyExtendedTimeout ? MINIMUM_BATCH_TIMEOUT_MS : initialTimeoutMs,
             disableThinking: true,
             onMetadata: metadata => log(`[Review verification model] ${repository}#${pullNumber} batch=${index + 1}${branch} attempt=${verifyAttempt} ${JSON.stringify(metadata)}`),
           });
@@ -376,17 +376,18 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
   if (!await isCurrent()) return { ...render(), cancelled: true };
   await persist();
   await onProgress(render(true));
-  let finished = 0, yielded = false;
+  let yieldCheck, yielded = false;
   async function runNextBatches() {
     try {
       while (!cancelled && !providerFailure && !yielded && attempted < todo.length && attempted < maxBatches &&
              Date.now() - started < maxDurationMs) {
         const index = todo[attempted++];
         await runBatch(plan.batches[index], index);
-        finished++;
-        // Leave enough work to justify reloading the snapshot. Never interrupt the other in-flight slot.
-        if (shouldYield && finished % 8 === 0 && todo.length - finished >= 8 && !providerFailure && !cancelled) {
-          yielded = await shouldYield();
+        // Count dispatched roots so both slots wait on the same decision before starting a fifth.
+        if (shouldYield && attempted % 4 === 0 && todo.length - attempted >= 8 && !providerFailure && !cancelled && !yielded) {
+          yieldCheck ??= shouldYield();
+          yielded = await yieldCheck;
+          yieldCheck = undefined;
         }
       }
     } catch (error) {

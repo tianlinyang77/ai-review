@@ -53,6 +53,25 @@ test('five busy PRs leave one success-only CI lane and preserve skipped job hist
   assert.equal(await queue.next(), undefined);
 });
 
+test('give a new PR a turn then serve the oldest eligible failure CI even during a PR burst', async t => {
+  const { queue } = await fixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: 1000000 });
+  const order = [];
+  const run = async job => { order.push(job.id); return { status: 'done' }; };
+  const dispatcher = createReviewDispatcher({ queue, workers: 1, meter: createModelUsageMeter(limitModelConcurrency({}, 8)),
+    reviewPullRequest: run, reviewWorkflowRun: run });
+  const ci = await queue.enqueue({ kind: 'ci', runConclusion: 'failure' });
+  t.mock.timers.tick(1);
+  const pr = await queue.enqueue({ pullNumber: 101 });
+  t.mock.timers.tick(1);
+  const newer = await queue.enqueue({ pullNumber: 102 });
+  while (await queue.next()) {
+    await dispatcher.dispatch();
+    await drained(dispatcher);
+  }
+  assert.deepEqual(order, [pr, ci, newer]);
+});
+
 test('502 defers the PR on disk, keeps the completed batch, restores after restart and accounts once', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1000000 });
   const { dir, queue, state } = await fixture(t);
@@ -137,7 +156,7 @@ test('a sustained 80 minute 502 outage allows only real probes and resumes after
   assert.equal(attempts - before, ids.length);
 });
 
-test('a backlogged large PR yields once, preserves creation time, and never repeats completed roots', async t => {
+test('a large PR can yield repeatedly without resetting its first start or repeating completed roots', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
   const { queue, state } = await fixture(t);
   const calls = [], starts = [];
@@ -168,17 +187,23 @@ test('a backlogged large PR yields once, preserves creation time, and never repe
   assert.equal(paused.status, 'queued');
   assert.equal(paused.reason, 'pr_yielded');
   assert.equal(paused.createdAt, 1_000_000);
-  assert.ok(paused.summary.completed >= 8 && paused.summary.completed < 32);
+  assert.equal(paused.summary.completed, 4);
+  assert.equal(paused.firstStartedAt, 1_000_200);
   assert.equal((await queue.next()).id, small);
   t.mock.timers.tick(100);
+  await dispatcher.dispatch();
+  await drained(dispatcher);
   await enqueue(3);
-  for (let i = 0; i < 3; i++) {
+  t.mock.timers.tick(10);
+  await enqueue(4);
+  for (let i = 0; i < 4; i++) {
     await dispatcher.dispatch();
     await drained(dispatcher);
   }
-  assert.deepEqual(starts, [[1, true], [2, true], [1, false], [3, true]]);
-  assert.equal(new Set(calls).size, 34);
-  assert.equal(calls.length, 34);
+  assert.deepEqual(starts, [[1, true], [2, true], [3, true], [1, true], [4, true], [1, true]]);
+  assert.equal(new Set(calls).size, 35);
+  assert.equal(calls.length, 35);
+  assert.equal((await queue.get(large)).firstStartedAt, paused.firstStartedAt);
   assert.equal((await queue.get(large)).status, 'done');
   assert.equal((await queue.get(large)).usage.totalTokens, 160);
 });

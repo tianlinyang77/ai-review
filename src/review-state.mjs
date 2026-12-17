@@ -45,7 +45,8 @@ export class ReviewQueue {
   }
   async enqueue(job, { skipReason } = {}) {
     const id = randomUUID();
-    const record = { ...job, id, createdAt: Date.now() };
+    const createdAt = Date.now();
+    const record = { ...job, id, createdAt, timingTracked: true, queuedAt: createdAt };
     if (skipReason) await this.update(record, 'skipped', { reason: skipReason });
     else await this.writeQueued({ ...record, status: 'queued' });
     return id;
@@ -53,7 +54,11 @@ export class ReviewQueue {
   async get(id) { return this.store.read(id); }
   async update(job, status, result = {}) {
     const record = { ...job, status, updatedAt: Date.now(), ...result };
-    if (record.status === 'queued') return this.writeQueued(record);
+    if (job.startedAt && job.executionMs !== null) {
+      record.executionMs = (job.executionMs ?? 0) + Math.max(0, record.updatedAt - job.startedAt);
+    }
+    delete record.startedAt;
+    if (record.status === 'queued') return this.writeQueued({ ...record, queuedAt: record.updatedAt });
     await this.store.write(job.id, record);
     if (job.status === 'queued') await this.removeMarker(job.id);
   }
@@ -74,24 +79,30 @@ export class ReviewQueue {
   }
   async recover() {
     for (const job of await this.store.entries()) {
-      if (job.status === 'running') await this.update(job, 'queued');
+      // The interrupted interval has no reliable end time. Never bill downtime as work.
+      if (job.status === 'running') await this.update({ ...job, executionMs: null }, 'queued');
       else if (job.status === 'queued') await this.markPending(job.id);
     }
   }
-  async next(now = Date.now(), eligible = () => true) { return (await this.store.entries(this.pendingDirectory))
-    .filter(j => j.status === 'queued' && (!Number.isFinite(j.notBefore) || j.notBefore <= now) && eligible(j))
-    .sort((a, b) => (a.yieldedAt ?? a.createdAt) - (b.yieldedAt ?? b.createdAt))[0]; }
+  async next(now = Date.now(), eligible = () => true, preferred) {
+    const ready = (await this.store.entries(this.pendingDirectory))
+      .filter(j => j.status === 'queued' && (!Number.isFinite(j.notBefore) || j.notBefore <= now) && eligible(j))
+      .sort((a, b) => (a.yieldedAt ?? a.createdAt) - (b.yieldedAt ?? b.createdAt));
+    return preferred ? ready.find(preferred) ?? ready[0] : ready[0];
+  }
   // Serialize claims inside the single service process. Multiple queue workers
   // may process different jobs concurrently, but can never claim the same file.
-  async claimNext(eligible) {
+  async claimNext(eligible, preferred) {
     let release;
     const previous = this.claimChain;
     this.claimChain = new Promise(resolve => { release = resolve; });
     await previous;
     try {
-      const job = await this.next(Date.now(), eligible);
+      const job = await this.next(Date.now(), eligible, preferred);
       if (!job) return undefined;
-      const claimed = { ...job, status: 'running', updatedAt: Date.now() };
+      const startedAt = Date.now();
+      const claimed = { ...job, status: 'running', updatedAt: startedAt, startedAt };
+      if (job.timingTracked) claimed.firstStartedAt ??= startedAt;
       delete claimed.notBefore;
       delete claimed.reason;
       await this.store.write(job.id, claimed);

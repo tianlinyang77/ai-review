@@ -49,8 +49,11 @@ function sampleHistory(now) {
       const requests = kind === 'pr' ? batches + pick(4) : 1 + pick(3);
       const inputTokens = requests * (1800 + pick(7200));
       const outputTokens = requests * (300 + pick(1100));
+      const firstStartedAt = createdAt + requests * 4200;
       rows.push({
         repository, kind, status: 'done', createdAt, updatedAt,
+        timingTracked: true, queuedAt: createdAt, firstStartedAt, executionMs: updatedAt - firstStartedAt,
+        modelTiming: { modelRequests: requests, modelTimeouts: 0, modelWaitMs: requests * 870 },
         summary: kind === 'pr' ? { batches, completed: batches, findings: pick(2) ? 0 : 1 + pick(3) } : {},
         usage: { requests, inputTokens, outputTokens, reasoningTokens: Math.floor(outputTokens * 0.6),
           totalTokens: inputTokens + outputTokens },
@@ -75,15 +78,26 @@ function sampleJobs(now, activeWorkers, count) {
     const running = i < activeWorkers;
     const job = {
       repository: repositories[i % repositories.length], kind, status: running ? 'running' : 'queued',
-      createdAt: now - (count - i) * minute,
+      createdAt: now - (count - i) * minute, timingTracked: true,
     };
+    job.queuedAt = job.createdAt;
     if (running) {
-      job.updatedAt = now - (5 - i) * minute;
+      job.firstStartedAt = job.startedAt = job.updatedAt = job.createdAt + (i + 1) * 31000;
+      job.modelTiming = { modelRequests: 7 - i, modelTimeouts: i === 0 ? 1 : 0, modelWaitMs: 13100 - i * 4000 };
       if (kind === 'pr') job.summary = { completed: 5 - i, batches: 8 + i };
-    } else if (i === activeWorkers) {
-      job.reason = 'provider_retry_scheduled';
-      job.notBefore = now + 2 * minute;
-      job.updatedAt = now - minute;
+    } else if (i === activeWorkers || i === 5) {
+      job.firstStartedAt = job.createdAt + 24000;
+      job.queuedAt = job.updatedAt = now - minute;
+      job.executionMs = job.updatedAt - job.firstStartedAt;
+      job.modelTiming = { modelRequests: 4, modelTimeouts: i === 5 ? 0 : 1, modelWaitMs: 9800 };
+      if (i === 5) {
+        job.reason = 'pr_yielded';
+        job.yieldedAt = job.queuedAt;
+        job.summary = { completed: 3, batches: 12 };
+      } else {
+        job.reason = 'provider_retry_scheduled';
+        job.notBefore = now + 2 * minute;
+      }
     }
     rows.push(job);
   }
@@ -101,8 +115,13 @@ async function sampleSnapshot(state) {
   const activeWorkers = state === 'empty' || cooldown ? 0 : 4;
   const rows = state === 'empty' ? [] : sampleJobs(now, activeWorkers, busy ? 60 : 10);
   const snapshot = await createDashboardSnapshot({
-    queue: { store: { entries: async () => rows } }, now, uptimeSeconds: 293820 + process.uptime(),
+    queue: { store: { entries: async () => rows } }, now, uptimeSeconds: cooldown ? 480 : 293820 + process.uptime(),
     activeWorkers, queueWorkers: 5, modelConcurrency: 8,
+    modelStats: {
+      modelWindowSeconds: cooldown ? 480 : 3600,
+      modelRequests: rows.length ? 128 : 0, modelTimeouts: rows.length ? 2 : 0,
+      p90ModelWaitSeconds: rows.length ? (busy ? 34 : 2.4) : null,
+    },
     modelPressure: { active: busy ? 8 : activeWorkers ? 6 : 0, waiting: busy ? 4 : 0,
       retryAt: cooldown ? now + 2 * minute : 0, probing: false },
     model: 'GLM-5.3-Flash', apiFormat: 'openai-chat', modelConfigured: true,

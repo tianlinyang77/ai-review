@@ -89,14 +89,32 @@
         <div class="panel-head"><h2>实时负载</h2><button class="text-link" id="loadInfo">运行配置<i data-icon="chevron"></i></button></div>
         <div class="current">
           <button data-scope="running"><span>审查中</span><b id="running">—</b></button>
-          <button data-scope="queued"><span>排队中</span><b id="pending">—</b></button>
-          <button data-scope="queued" title="从首次入队算起，包含延迟重试和让位时间"><span>最长等待</span><b id="oldest">—</b></button>
+          <button data-scope="queued" title="包括首次排队、续审和退避中的任务"><span>待执行</span><b id="pending">—</b></button>
+          <button data-scope="backoff" title="尚未到最早重试时间的待执行任务"><span>其中退避</span><b id="backoff">—</b></button>
         </div>
         <div id="capacity"></div>
         <div class="model-line"><i data-icon="chip"></i><strong id="model">—</strong><span id="modelWait"></span></div>
       </section>
       <section class="panel composition" id="composition" hidden></section>
     </div>
+    <section class="panel latency" id="latency" aria-label="当前排队与近一小时服务指标" hidden>
+      <button data-scope="first">
+        <span>PR 待首次启动<i data-icon="chevron"></i></span><strong id="waitingFirst">—</strong>
+        <small id="firstLongest"></small>
+      </button>
+      <div>
+        <span>PR 首次排队 P90</span><strong id="firstP90">—</strong>
+        <small id="firstSample"></small>
+      </div>
+      <div>
+        <span title="已结束请求等待本服务模型并发名额的时间">模型等待 P90</span><strong id="modelP90">—</strong>
+        <small id="modelSample"></small>
+      </div>
+      <div>
+        <span>模型超时率</span><strong id="timeoutRate">—</strong>
+        <small id="timeoutSample"></small>
+      </div>
+    </section>
     <section class="panel" id="taskPanel">
       <div class="queue-top">
         <h2>任务动态</h2>

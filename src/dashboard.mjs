@@ -122,7 +122,41 @@ function attentionExplanation(job, status) {
   return { reason: '暂停原因未记录', nextStep: '需查服务端任务日志；历史记录无法推断具体原因。', category: 'other' };
 }
 
-function publicJob(job, now, liveProgress) {
+function taskTiming(job, now, liveTimings) {
+  if (!job.timingTracked) return null;
+  const model = liveTimings?.get(job.id) ?? job.modelTiming;
+  const readyAt = Math.max(job.queuedAt, job.notBefore ?? 0);
+  const activeMs = job.status === 'running' ? Math.max(0, now - job.startedAt) : 0;
+  return {
+    firstWaitSeconds: job.firstStartedAt ? Math.max(0, job.firstStartedAt - job.createdAt) / 1000 : null,
+    queuedSeconds: job.status === 'queued' && readyAt <= now ? (now - readyAt) / 1000 : null,
+    executionSeconds: job.firstStartedAt && job.executionMs !== null ? ((job.executionMs ?? 0) + activeMs) / 1000 : null,
+    modelWaitSeconds: model?.modelRequests ? model.modelWaitMs / 1000 : null,
+    modelRequests: model?.modelRequests ?? 0,
+    modelTimeouts: model?.modelTimeouts ?? 0,
+  };
+}
+
+function latencySummary(rows, now, modelStats) {
+  const waits = [];
+  let waitingFirst = 0, oldestFirstWaitSeconds = null;
+  for (const job of rows) {
+    if (!job.timingTracked || jobKind(job) !== 'pr') continue;
+    if (job.firstStartedAt > now - hourMs && job.firstStartedAt <= now) {
+      waits.push(Math.max(0, job.firstStartedAt - job.createdAt) / 1000);
+    } else if (!job.firstStartedAt && job.status === 'queued' && !(job.notBefore > now)) {
+      waitingFirst++;
+      oldestFirstWaitSeconds = Math.max(oldestFirstWaitSeconds ?? 0, (now - job.createdAt) / 1000);
+    }
+  }
+  waits.sort((a, b) => a - b);
+  return { waitingFirst, oldestFirstWaitSeconds, firstStarts: waits.length,
+    p50FirstWaitSeconds: waits[Math.ceil(waits.length * 0.5) - 1] ?? null,
+    p90FirstWaitSeconds: waits[Math.ceil(waits.length * 0.9) - 1] ?? null,
+    ...modelStats };
+}
+
+function publicJob(job, now, liveProgress, liveTimings) {
   const repository = safeRepository(job.repository);
   const kind = jobKind(job);
   const status = visibleStatuses.includes(job.status) ? job.status : 'paused';
@@ -146,6 +180,8 @@ function publicJob(job, now, liveProgress) {
     createdAt,
     updatedAt: safeTimestamp(stamp),
     retryAt: safeTimestamp(job.notBefore),
+    yielded: status === 'queued' && job.reason === 'pr_yielded',
+    timing: taskTiming(job, now, liveTimings),
     elapsedSeconds: createdAt ? Math.max(0, Math.round((now - job.createdAt) / 1000)) : null,
     ageSeconds: stamp ? Math.max(0, Math.round((now - stamp) / 1000)) : null,
     progress: jobProgress(progress ?? job.summary),
@@ -402,6 +438,8 @@ export function dashboardAuthorized(request, configuredToken) {
 export async function createDashboardSnapshot({
   queue,
   liveProgress,
+  liveTimings,
+  modelStats = { modelRequests: 0, modelTimeouts: 0, p90ModelWaitSeconds: null, modelWindowSeconds: 0 },
   activeWorkers = 0,
   recoveryActive = false,
   modelPressure,
@@ -419,7 +457,7 @@ export async function createDashboardSnapshot({
   for (const row of rows) counts[visibleStatuses.includes(row.status) ? row.status : 'paused']++;
   const activeJobs = rows.filter(row => row.status === 'running' || row.status === 'queued')
     .sort((a, b) => a.status === b.status ? a.createdAt - b.createdAt : a.status === 'running' ? -1 : 1)
-    .map(job => publicJob(job, now, liveProgress));
+    .map(job => publicJob(job, now, liveProgress, liveTimings));
   const repositories = new Set(rows.map(row => safeRepository(row.repository)).filter(value => value !== 'unknown/unknown'));
   const { activity, windows } = activitySummary(rows, now);
   const usage = usageSummary(rows, now, windows);
@@ -466,9 +504,10 @@ export async function createDashboardSnapshot({
     },
     counts,
     attentionSummary,
+    latency: latencySummary(rows, now, modelStats),
     activity,
     activeJobs,
-    jobs: rows.slice(0, 50).map(job => publicJob(job, now, liveProgress)),
+    jobs: rows.slice(0, 50).map(job => publicJob(job, now, liveProgress, liveTimings)),
     attentionJobs: rows.filter(job => job.status === 'paused').map(job => publicJob(job, now)),
   };
 }

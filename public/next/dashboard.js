@@ -2,7 +2,8 @@ const $ = id => document.getElementById(id);
 const icon = (name, extra = '') => `<svg class="icon ${extra}" aria-hidden="true"><use href="#ico-${name}"></use></svg>`;
 const escape = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt = n => n.toLocaleString('zh-CN');
-const stateNames = {running:'审查中',queued:'排队中',done:'已完成',paused:'已暂停',skipped:'已跳过',stale:'已过期'};
+const stateNames = {running:'审查中',queued:'待执行',done:'已完成',paused:'已暂停',skipped:'已跳过',stale:'已过期'};
+const queuePhases = {first:'首次排队',yielded:'让位续审',backoff:'退避中'};
 const pageNames = {overview:'运行概览', queue:'审查任务', rankings:'仓库排行', usage:'模型用量'};
 const periods = {last24h:'近 24 小时',last7d:'近 7 天',last30d:'近 30 天',all:'累计'};
 const preview = document.body.dataset.preview === 'true';
@@ -24,11 +25,21 @@ function compact(n, html = false) {
   const value = (n/div).toLocaleString('zh-CN',{ maximumFractionDigits: div === 1 ? 0 : n/div < 10 ? 2 : 1 });
   return value + (html && unit ? `<small>${unit}</small>` : unit);
 }
-function duration(sec, html = false) {
+function duration(sec) {
   if (sec == null) return '—';
+  if (sec > 0 && sec < 1) return `${Math.round(sec*1000)} 毫秒`;
   const [num, unit] = sec >= 86400 ? [Math.floor(sec/86400),'天'] : sec >= 3600 ?
-    [+(sec/3600).toFixed(1),'小时'] : sec >= 60 ? [Math.floor(sec/60),'分钟'] : [sec,'秒'];
-  return html ? `${num}<small>${unit}</small>` : `${num} ${unit}`;
+    [+(sec/3600).toFixed(1),'小时'] : sec >= 60 ? [Math.floor(sec/60),'分钟'] : [+sec.toFixed(1),'秒'];
+  return `${num} ${unit}`;
+}
+function waitTime(sec) {
+  if (sec >= 60 && sec < 3600 && sec % 60 >= 1) return `${Math.floor(sec/60)} 分 ${Math.floor(sec%60)} 秒`;
+  return duration(sec);
+}
+function timeoutRate(stats) {
+  if (!stats?.modelRequests || stats.modelTimeouts == null) return '—';
+  const percent = 100 * stats.modelTimeouts / stats.modelRequests;
+  return percent > 0 && percent < 0.1 ? '<0.1%' : fmt(+percent.toFixed(1))+'%';
 }
 function press(group, key, value) {
   for (const button of $(group).querySelectorAll('button')) {
@@ -78,7 +89,10 @@ function about() {
   showDialog('统计口径', `<h3>任务与完成数</h3><p>新增按创建时间统计，PR 多次提交、CI 重跑会分别计数。CI 任务包括成功回填和跳过的工作流，只有部分任务会调用模型。完成按任务最后更新时间统计，只计已完成，排除已跳过、已过期和已暂停。两个数字可能来自不同批任务。</p>
   <h3>报告问题</h3><p>合计已完成 PR 审查报告的问题条数。同一问题可能跨轮次重复，未做缺陷去重，也未统计 CI 日志中的异常。</p>
   <h3>用量与时间</h3><p>按任务最后更新时间汇总已上报用量，推理 Token 已包含在输出中。未上报的请求无法统计。图表按北京时间显示，近 24 小时、7 天和 30 天均从数据时间向前滚动。累计按自然月分组。</p>
-  <h3>实时队列</h3><p>等待时长从首次入队算起，包括重试与大 PR 让位的时间。累计暂停记录单独保留。看板仅展示通用服务，不包含独立 LightOp 机器人。</p>`);
+  <h3>首次排队与本轮排队</h3><p>首次排队从任务入队计至首次启动。当前最长等待只看尚未启动的 PR。近 1 小时的首次排队统计只看期间首次启动的 PR。P50 是中位数，P90 表示约 90% 的样本等待时间不超过这个值。</p>
+  <p>本轮排队从任务本次可执行时算起。大 PR 让位后重新排队，退避期间暂不计时。累计执行只统计各轮运行的时间。历史任务缺少计时记录时显示“—”。</p>
+  <h3>模型等待与超时率</h3><p>模型等待指请求等待本服务模型并发名额的时间。近 1 小时按本进程已结束的模型请求统计，服务重启后从启动时算起。超时率为超时次数除以已结束请求数。以上指标独立于页面的统计范围。</p>
+  <p>累计暂停记录单独保留。看板仅展示通用服务，不包含独立 LightOp 机器人。</p>`);
 }
 async function copyBrief() {
   const a = activity(), u = usage();
@@ -230,10 +244,9 @@ new ResizeObserver(drawChart).observe($('chart'));
 function renderLoad() {
   const {runtime:r,totals,activeJobs} = snapshot;
   const p=r.modelPressure;
-  const queued=activeJobs.filter(job=>job.status==='queued');
   $('running').textContent=fmt(totals.running);
   $('pending').textContent=fmt(totals.pending);
-  $('oldest').innerHTML=duration(queued.length ? queued[0].elapsedSeconds : null,true);
+  $('backoff').textContent=fmt(activeJobs.filter(job=>phase(job)==='backoff').length);
   $('model').textContent=r.model || '未配置';
   $('modelWait').textContent = p ? `等待模型 ${p.waiting}` : '暂无占用数据';
   $('capacity').innerHTML = [
@@ -242,6 +255,18 @@ function renderLoad() {
   ].map(([title,value,max,tone])=>`<div class="${tone}">
     <div class="capacity-label"><span>${title}</span><b>${value ?? '—'} <span class="muted">/ ${max}</span></b></div>
     <div class="lanes" aria-hidden="true">${Array.from({length:max},(_,i)=>`<span class="${i<value?'occupied':''}"></span>`).join('')}</div></div>`).join('');
+}
+function renderLatency() {
+  const l=snapshot.latency ?? {};
+  const modelWindow='近 '+duration(l.modelWindowSeconds);
+  $('waitingFirst').textContent=l.waitingFirst == null ? '—' : fmt(l.waitingFirst)+' 条';
+  $('firstLongest').textContent='当前最长等待 '+waitTime(l.oldestFirstWaitSeconds);
+  $('firstP90').textContent=waitTime(l.p90FirstWaitSeconds);
+  $('firstSample').textContent=l.firstStarts==null?'—':`近 1 小时 · ${fmt(l.firstStarts)} 条 PR · P50 ${waitTime(l.p50FirstWaitSeconds)}`;
+  $('modelP90').textContent=waitTime(l.p90ModelWaitSeconds);
+  $('modelSample').textContent=l.modelRequests==null?'—':`本进程${modelWindow} · ${fmt(l.modelRequests)} 次请求`;
+  $('timeoutRate').textContent=timeoutRate(l);
+  $('timeoutSample').textContent=l.modelRequests?`${modelWindow} · 超时 ${fmt(l.modelTimeouts)} / ${fmt(l.modelRequests)} 次`:'暂无已结束请求';
 }
 function renderUsage() {
   const u=usage();
@@ -281,43 +306,64 @@ let visibleJobs=[];
 function scopeJobs() {
   return queueTab==='active'?snapshot.activeJobs:queueTab==='recent'?snapshot.jobs:snapshot.attentionJobs;
 }
+function phase(job) {
+  if (job.status!=='queued') return job.status;
+  if (job.retryAt && Date.parse(job.retryAt)>Date.parse(snapshot.generatedAt)) return 'backoff';
+  if (job.yielded) return 'yielded';
+  if (job.timing?.queuedSeconds!=null && job.timing.firstWaitSeconds==null) return 'first';
+  return 'queued';
+}
+function taskState(job) {
+  return queuePhases[phase(job)] ?? stateNames[job.status];
+}
 function taskProgress(job) {
   const p=job.progress;
   if (job.status==='running' && p.total) return `<div class="progress">${meter(p.completed,p.total)}${fmt(p.completed)} / ${fmt(p.total)} 批</div>`;
   if(job.status==='paused') return escape(job.reason || '等待复查');
   if(job.status==='done') return job.kind==='pr' ? `报告 ${fmt(p.findings)} 条问题` : '处理完成';
-  if(job.retryAt && Date.parse(job.retryAt)>Date.parse(snapshot.generatedAt)) return `${clock(job.retryAt).slice(11,16)} 后重试`;
+  if(phase(job)==='backoff') return `最早重试 ${clock(job.retryAt).slice(11)}`;
+  if(job.yielded) return p.total ? `已保存 ${p.completed} / ${p.total} 批` : '已保存审查进度';
   if(job.reason) return escape(job.reason);
-  if(job.status==='queued')return '等待执行';
+  if(job.status==='queued')return '等待调度';
   if(job.status==='running')return job.kind==='ci'?'处理工作流':'准备审查';
   return '—';
 }
 function openJob(job) {
-  const p=job.progress;
-  const items=[['仓库',job.repository],['类型',job.kind==='pr'?'PR 审查':'CI 任务'],['状态',stateNames[job.status]],['入队',clock(job.createdAt)],['最近变化',clock(job.updatedAt)]];
+  const p=job.progress, t=job.timing;
+  const items=[['仓库',job.repository],['类型',job.kind==='pr'?'PR 审查':'CI 任务'],['状态',taskState(job)],['首次入队',clock(job.createdAt)],['最近变化',clock(job.updatedAt)]];
   if (job.status==='queued' && job.retryAt) items.push(['最早重试',clock(job.retryAt)]);
   if (p.total) items.push(['已完成批次',`${p.completed} / ${p.total}`],['失败批次',p.failures]);
+  if (job.kind==='pr' && job.status==='running' && p.completed>=4 && p.completed<p.total && !p.failures && t?.executionSeconds) {
+    const remaining = t.executionSeconds * (p.total-p.completed) / p.completed;
+    items.push(['预计剩余执行',`约 ${waitTime(remaining)}（按已完成批次均速，不含后续排队）`]);
+  }
   if(job.kind==='pr' && (p.findings || job.status==='done')) items.push(['报告问题',p.findings+' 条']);
-  showDialog(taskLabel(job),detailsList(items)+
+  const times=detailsList([
+    ['首次排队',waitTime(t?.firstWaitSeconds)],['本轮排队',waitTime(t?.queuedSeconds)],
+    ['累计执行',waitTime(t?.executionSeconds)],['累计模型等待',waitTime(t?.modelWaitSeconds)],
+    ['模型超时率',timeoutRate(t)],['超时 / 已结束请求',t?.modelRequests ? `${t.modelTimeouts} / ${t.modelRequests} 次` : '—'],
+  ]);
+  showDialog(taskLabel(job),`<div class="job-info">${detailsList(items)}</div>`+
     (job.reason?`<h3>${escape(job.reason)}</h3>`:'')+(job.nextStep?`<p>${escape(job.nextStep)}</p>`:'')+
+    `<div class="job-times">${times}</div><p>${t ? '首次启动后记录首次排队时间。退避期间不计本轮排队。模型等待按请求累加，并发时可能重叠，不能与执行时长相加。' : '这条任务没有计时记录。'}</p>`+
     `<div class="actions"><a class="primary" href="${escape(job.href)}" target="_blank" rel="noreferrer">在 GitHub 查看${preview?'仓库':''}${icon('out')}</a></div>`);
 }
 function setTab(tab,status='all',reset=false) {
   queueTab=tab;
   pageNo=1;
   press('tabs','tab',tab);
-  const kinds=tab==='active'?['running','queued']:Object.keys(stateNames);
+  const states=tab==='active'?{running:stateNames.running,queued:stateNames.queued,...queuePhases}:stateNames;
   $('status').hidden=tab==='paused';
-  $('status').innerHTML='<option value="all">全部状态</option>'+kinds.map(key=>`<option value="${key}">${stateNames[key]}</option>`).join('');
+  $('status').innerHTML='<option value="all">全部状态</option>'+Object.entries(states).map(([key,label])=>`<option value="${key}">${label}</option>`).join('');
   $('status').value=status;
-  if (reset) { $('kind').value='all'; $('search').value=''; }
+  if (reset) { $('kind').value=status==='first'?'pr':'all'; $('search').value=''; }
   if(snapshot)renderQueue();
 }
 const taskLabel = job => job.reference.replace(/^Run /,'CI #');
 function renderQueue() {
   const query=$('search').value.trim().toLowerCase(), kind=$('kind').value,status=$('status').value;
   const src=scopeJobs();
-  const items=src.filter(job=>(kind==='all'||job.kind===kind)&&(status==='all'||job.status===status)&&
+  const items=src.filter(job=>(kind==='all'||job.kind===kind)&&(status==='all'||job.status===status||phase(job)===status)&&
     `${job.repository} ${job.reference} ${taskLabel(job)}`.toLowerCase().includes(query));
   const size=page==='queue'?15:6, pages=Math.max(1,Math.ceil(items.length/size));
   pageNo=Math.min(pageNo,pages);
@@ -344,16 +390,21 @@ function renderQueue() {
     return;
   }
   $('taskContent').innerHTML=`<table class="job-table">
-    <thead><tr><th>仓库</th><th>任务</th><th>状态</th><th>${queueTab==='paused'?'暂停原因':'进度 / 结果'}</th><th>${queueTab==='active'?'入队时长':'最近变化'}</th><th>详情</th></tr></thead>
+    <thead><tr><th>仓库</th><th>任务</th><th>状态${queueTab==='active'?'':' / 最近变化'}</th><th>${queueTab==='paused'?'暂停原因':'进度 / 结果'}</th><th>排队时长</th><th>累计执行</th><th>详情</th></tr></thead>
     <tbody>${visibleJobs.map((job,i)=>{
-      const pr=job.kind==='pr';
+      const pr=job.kind==='pr', t=job.timing;
       const full=escape(job.repository);
+      const current=job.status==='queued';
+      const updated=queueTab==='active'?'':`<small title="${clock(job.updatedAt)}">${job.ageSeconds==null?'—':duration(job.ageSeconds)+'前'}</small>`;
       return `<tr>
         <td><span class="repo-name" title="${full}">${icon('repo')}${escape(job.repository.replace(/^HYGON-AI\//i,''))}</span></td>
         <td><a class="job-link ${pr?'violet':'blue'}" href="${escape(job.href)}" target="_blank" rel="noreferrer">${icon(job.kind)}${escape(taskLabel(job))}${icon('out','external')}</a></td>
-        <td><span class="pill ${job.status}">${stateNames[job.status]}</span></td>
+        <td><span class="pill ${job.status}">${taskState(job)}</span>${updated}</td>
         <td>${taskProgress(job)}</td>
-        <td title="${clock(queueTab==='active'?job.createdAt:job.updatedAt)}">${queueTab==='active'?duration(job.elapsedSeconds):duration(job.ageSeconds)+'前'}</td>
+        <td>${current?'本轮':'首次'}<span class="mobile-label">排队</span> ${waitTime(current?t?.queuedSeconds:t?.firstWaitSeconds)}
+          ${current && t?.firstWaitSeconds!=null?`<small>首次<span class="mobile-label">排队</span> ${waitTime(t.firstWaitSeconds)}</small>`:''}</td>
+        <td><span class="mobile-label">累计执行 </span>${waitTime(t?.executionSeconds)}
+          <small title="各请求累计等待本地模型并发名额的时间，可能重叠">模型等待 ${waitTime(t?.modelWaitSeconds)}</small></td>
         <td><button class="icon-button" data-row="${i}" aria-label="${full} ${escape(job.reference)} 详情">${icon('chevron')}</button></td>
       </tr>`;
     }).join('')}</tbody></table>`;
@@ -394,7 +445,7 @@ function render() {
   $('load').hidden=!top;
   $('trendSwitch').hidden=!top;
   $('composition').hidden=!isUsage;
-  $('taskPanel').hidden=!top&&page!=='queue';
+  $('latency').hidden=$('taskPanel').hidden=!top&&page!=='queue';
   $('ranks').hidden=page!=='rankings';
   $('daily').hidden=!isUsage;
   $('trendTitle').textContent=isUsage?'Token 使用趋势':'任务趋势';
@@ -407,7 +458,7 @@ function render() {
     if(top) renderLoad();
     else renderUsage();
   }
-  if (top || page==='queue') renderQueue();
+  if (top || page==='queue') { renderLatency(); renderQueue(); }
   if (page==='rankings') renderRanks();
 }
 function navigate() {
@@ -479,7 +530,7 @@ async function refresh() {
     if (pressure?.retryAt) {
       $('cooldown').textContent=pressure.probing || pressure.retryAt<=Date.parse(data.generatedAt)
         ?'模型通道正在恢复，等待实际请求验证可用性。'
-        :`模型暂时不可用，预计 ${shortTime(pressure.retryAt)} 后尝试恢复。任务已保留在队列。`;
+        :`模型暂时不可用，最早可在 ${shortTime(pressure.retryAt)} 后重试。任务已保留在队列。`;
     }
     $('main').classList.remove('waiting');
     render();

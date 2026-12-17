@@ -157,3 +157,58 @@ test('monthly buckets respect Shanghai midnight across a year boundary and keep 
     ['2026-02-28T16:00:00.000Z', 1, 0],
   ]);
 });
+
+test('the queue measures first wait once and excludes retry backoff, subsequent waits and restart downtime from execution', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const queue = await fixture(t, []);
+  const id = await queue.enqueue({ pullNumber: 321 });
+  const snapshot = async (extra = {}) => createDashboardSnapshot({ queue, ...extra });
+  t.mock.timers.tick(5000);
+  const waiting = await snapshot();
+  assert.equal(waiting.latency.waitingFirst, 1);
+  assert.equal(waiting.latency.oldestFirstWaitSeconds, 5);
+  assert.equal(waiting.latency.p90FirstWaitSeconds, null);
+  assert.equal(waiting.activeJobs[0].timing.firstWaitSeconds, null);
+  const started = await queue.claimNext();
+  t.mock.timers.tick(8500);
+  const running = await snapshot({ liveTimings: new Map([[id, {modelWaitMs: 1500, modelRequests: 2, modelTimeouts: 1}]]) });
+  assert.deepEqual(running.activeJobs[0].timing, { firstWaitSeconds: 5, queuedSeconds: null,
+    executionSeconds: 8.5, modelWaitSeconds: 1.5, modelRequests: 2, modelTimeouts: 1 });
+  assert.equal(running.latency.waitingFirst, 0);
+  assert.equal(running.latency.firstStarts, 1);
+  await queue.update(started, 'queued', { notBefore: Date.now()+60000 });
+  assert.equal((await snapshot()).activeJobs[0].timing.queuedSeconds, null);
+  t.mock.timers.tick(62000);
+  assert.equal((await snapshot()).activeJobs[0].timing.queuedSeconds, 2);
+  const resumed = await queue.claimNext();
+  t.mock.timers.tick(3500);
+  await queue.update(resumed, 'queued', { reason: 'pr_yielded', yieldedAt: Date.now() });
+  const yielded = await snapshot();
+  assert.equal(yielded.activeJobs[0].yielded, true);
+  assert.equal(yielded.latency.p90FirstWaitSeconds, 5);
+  assert.equal(yielded.activeJobs[0].timing.executionSeconds, 12);
+  assert.equal(yielded.latency.waitingFirst, 0);
+  await queue.claimNext();
+  t.mock.timers.tick(hour);
+  await queue.recover();
+  const recovered = await snapshot();
+  assert.equal(recovered.latency.firstStarts, 0);
+  assert.equal(recovered.activeJobs[0].timing.executionSeconds, null);
+  assert.equal(recovered.activeJobs[0].timing.firstWaitSeconds, 5);
+});
+
+test('PR wait percentiles use all first claims in the last hour, excluding legacy history and CI', async t => {
+  const queue = await fixture(t, [
+    ...Array.from({length: 10}, (_, i) => ({ status: 'done', timingTracked: true,
+      createdAt: now - i * 1000, firstStartedAt: now, executionMs: 0 })),
+    { kind: 'ci', status: 'running', createdAt: now - 300000, timingTracked: true, startedAt: now, firstStartedAt: now },
+    { status: 'queued', createdAt: now - day },
+    { status: 'done', timingTracked: true, createdAt: now - day, firstStartedAt: now - hour, executionMs: 0 },
+  ]);
+  const result = await createDashboardSnapshot({ queue, now });
+  assert.equal(result.latency.firstStarts, 10);
+  assert.equal(result.latency.p50FirstWaitSeconds, 4);
+  assert.equal(result.latency.p90FirstWaitSeconds, 8);
+  assert.equal(result.activeJobs.find(j=>j.status==='queued').timing, null);
+  assert.equal(result.latency.p90ModelWaitSeconds, null);
+});
