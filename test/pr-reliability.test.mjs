@@ -71,6 +71,10 @@ test('persistent generation timeouts leave the original batch incomplete without
   const [record] = await state.entries();
   assert.equal(record.results[0].children, undefined);
   assert.equal(record.results[0].failure.code, 'timeout');
+  assert.equal(result.timeoutFailures, 1);
+  const resumed = await reviewPrBatches({ ...options, client, state });
+  assert.equal(calls, 3);
+  assert.equal(resumed.timeoutFailures, 1);
 });
 
 test('only oversized generation input splits; continuation reuses its completed child', async t => {
@@ -119,6 +123,7 @@ for (const [problem, fail, expectedAttempts] of [
     assert.equal(calls.length, 1 + expectedAttempts);
     assert.equal(typeof calls[1].isCurrent, 'function');
     if (problem === 'timeout') {
+      assert.equal(first.timeoutFailures, 1);
       assert.equal(calls[1].input, calls[2].input);
       assert.equal(calls[2].timeoutMs, 300000);
     }
@@ -158,7 +163,7 @@ test('a fast slot picks up the third batch while the first is still in flight', 
 
 const largePr = { ...threeBatches, files: Array.from({ length: 20 }, (_, i) => ({ ...file, filename: 'part' + i + '.py' })) };
 
-test('both slots wait for a single slow yield decision before dispatching batch five', async () => {
+test('both slots wait for a single slow yield decision before dispatching batch three', async () => {
   const decision = Promise.withResolvers();
   let calls = 0, checks = 0;
   const client = { async generateReview() { calls++; return clean; } };
@@ -167,12 +172,12 @@ test('both slots wait for a single slow yield decision before dispatching batch 
   decision.resolve(true);
   const result = await review;
   assert.equal(checks, 1);
-  assert.equal(calls, 4);
-  assert.equal(result.completed, 4);
+  assert.equal(calls, 2);
+  assert.equal(result.completed, 2);
   assert.equal(result.yielded, true);
 });
 
-test('yield waits for the in-flight peer even when the other slot finishes three batches', async () => {
+test('yield waits for the in-flight peer even when the other slot finishes first', async () => {
   const slow = Promise.withResolvers();
   let calls = 0, checks = 0, settled = false;
   const client = { async generateReview() {
@@ -185,10 +190,10 @@ test('yield waits for the in-flight peer even when the other slot finishes three
   slow.resolve();
   assert.equal(settled, false);
   assert.equal(checks, 1);
-  assert.equal((await review).completed, 4);
+  assert.equal((await review).completed, 2);
 });
 
-test('repeated yields resume untouched batches and finish the last eight without yielding', async t => {
+test('repeated yields resume untouched batches and finish the last four without yielding', async t => {
   const state = await makeState(t);
   const calls = [];
   let checks = 0;
@@ -198,16 +203,18 @@ test('repeated yields resume untouched batches and finish the last eight without
   } };
   const run = () => reviewPrBatches({ ...largePr, state, client, async shouldYield() { return ++checks > 1; } });
   const first = await run();
-  assert.equal(first.completed, 8);
+  assert.equal(first.completed, 4);
   assert.equal(first.yielded, true);
-  const second = await run();
-  assert.equal(second.completed, 12);
-  assert.equal(second.yielded, true);
+  for (const completed of [6, 8, 10, 12, 14, 16]) {
+    const next = await run();
+    assert.equal(next.completed, completed);
+    assert.equal(next.yielded, true);
+  }
   const last = await run();
   assert.equal(last.yielded, false);
   assert.equal(last.partial, false);
   assert.equal(last.completed, 20);
-  assert.equal(checks, 3);
+  assert.equal(checks, 8);
   assert.deepEqual(calls.sort(), largePr.files.map(f => f.filename).sort());
 });
 

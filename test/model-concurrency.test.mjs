@@ -15,11 +15,46 @@ function client(fetchImpl, events, limit = 8) {
 const success = () => Response.json({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'OK' } }] });
 const options = { stage: 'generation', input: 'private-code', instructions: 'secret-prompt' };
 
+test('saturated slots go to unserved tasks first, then to the oldest eligible batch', async () => {
+  const started = [], gates = new Map();
+  const meter = createModelUsageMeter(client(async (url, request) => {
+    const name = JSON.parse(request.body).messages[1].content;
+    started.push(name);
+    await gates.get(name).promise;
+    return success();
+  }, [], 2));
+  const submit = (task, input, stage = 'generation') => {
+    gates.set(input, Promise.withResolvers());
+    return task.run(() => meter.client.generateReview({ ...options, input, stage }));
+  };
+  const first = meter.createScope(), big = meter.createScope();
+  const initial = [submit(first, 'first-1'), submit(first, 'first-2')];
+  const waiting = [submit(big, 'batch-1'), submit(big, 'verify', 'verification'),
+    submit(meter.createScope(), 'short'), submit(meter.createScope(), 'ci', 'ci')];
+  assert.equal(meter.client.pressure().waiting, 4);
+  gates.get('first-1').resolve();
+  gates.get('first-2').resolve();
+  await Promise.all(initial);
+  assert.deepEqual(started, ['first-1', 'first-2', 'batch-1', 'short']);
+  gates.get('short').resolve();
+  await waiting[2];
+  assert.equal(started.at(-1), 'ci');
+  waiting.push(submit(meter.createScope(), 'new'));
+  gates.get('batch-1').resolve();
+  await waiting[0];
+  assert.equal(started.at(-1), 'verify');
+  for (const gate of gates.values()) gate.resolve();
+  await Promise.all(waiting);
+  assert.equal(started.at(-1), 'new');
+  assert.equal(big.timing().modelRequests, 2);
+  assert.equal(meter.client.pressure().active, 0);
+});
+
 test('saturated FIFO bounds 50 mixed requests, measures queue wait, and drops superseded versions', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
   const first = Promise.withResolvers();
   let calls = 0, running = 0, peak = 0;
-  const events = [];
+  const events = [], checked = [];
   const model = client(async () => {
     calls++;
     peak = Math.max(peak, ++running);
@@ -28,12 +63,16 @@ test('saturated FIFO bounds 50 mixed requests, measures queue wait, and drops su
     return success();
   }, events);
   const jobs = Array.from({ length: 50 }, (_, i) => model.generateReview({ ...options,
-    stage: ['generation','verification','ci'][i % 3], isCurrent: async () => i !== 10 }));
+    stage: ['generation','verification','ci'][i % 3], isCurrent: async () => {
+      checked.push(i);
+      return i !== 10;
+    } }));
   assert.deepEqual(model.pressure(), { active: 8, waiting: 42, retryAt: 0, probing: false });
   t.mock.timers.tick(3500);
   first.resolve();
   const results = await Promise.allSettled(jobs);
   assert.equal(peak, 8);
+  assert.deepEqual(checked, Array.from({ length: 42 }, (_, i) => i + 8));
   assert.equal(calls, 49);
   assert.equal(results[10].reason.code, 'snapshot_changed');
   assert.equal(results.filter(r => r.value === 'OK').length, 49);
@@ -164,11 +203,14 @@ test('concurrent scopes keep retry timing independent of token metadata and one 
 });
 
 test('GitHub lookup errors after a slot wait cannot trigger model backoff', async () => {
-  const model = client(async () => success(), [], 1);
+  const events = [];
+  const model = client(async () => success(), events, 1);
+  const cause = Object.assign(new Error('private GitHub details'), { name: 'HttpError', status: 503 });
   const prior = model.generateReview(options);
-  const later = model.generateReview({ ...options, isCurrent: async () => { throw Object.assign(new Error(), { status: 503 }); } });
+  const later = model.generateReview({ ...options, isCurrent: async () => { throw cause; } });
   await prior;
-  await assert.rejects(later, { code: 'snapshot_unavailable' });
+  await assert.rejects(later, error => error.code === 'snapshot_unavailable' && error.cause === cause);
+  assert.doesNotMatch(events.join(''), /private GitHub details/);
   assert.equal(model.pressure().retryAt, 0);
   assert.equal(model.pressure().active, 0);
 });

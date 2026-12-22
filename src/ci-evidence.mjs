@@ -1,3 +1,4 @@
+import { RequestError } from 'octokit';
 import { makeBatches } from './pr-review.mjs';
 import { qualityGateLogStatus } from './ci-publication.mjs';
 
@@ -112,16 +113,45 @@ export async function readLogStream(body, { maxBytes = 32 * 1024 * 1024 } = {}) 
 
 export async function jobLog(octokit, owner, repo, jobId) {
   const auth = await octokit.auth({ type: 'installation' });
-  const response = await fetch(`https://api.github.com/repos/${owner}/${repo}/actions/jobs/${jobId}/logs`, {
+  const response = await fetchLog(`https://api.github.com/repos/${owner}/${repo}/actions/jobs/${jobId}/logs`, {
     headers: { authorization: `Bearer ${auth.token}`, accept: 'application/vnd.github+json' },
     redirect: 'manual', signal: AbortSignal.timeout(15000),
   });
-  if (response.status !== 302) throw new Error(`Log redirect HTTP ${response.status}`);
+  if (response.status !== 302) throw logRequestError(response);
   const location = new URL(response.headers.get('location'));
   if (location.protocol !== 'https:') throw new Error('Log URL must use HTTPS');
-  const download = await fetch(location, { signal: AbortSignal.timeout(60000), redirect: 'error' });
-  if (!download.ok) throw new Error(`Log download HTTP ${download.status}`);
-  return readLogStream(download.body);
+  const download = await fetchLog(location, { signal: AbortSignal.timeout(60000), redirect: 'error' });
+  if (!download.ok) throw logRequestError(download);
+  const log = await readLogStream(download.body);
+  if (log.readError) throw logRequestError();
+  return log;
+}
+
+async function fetchLog(url, options) {
+  try { return await fetch(url, options); }
+  catch { throw logRequestError(); }
+}
+
+// The redirect target is a signed URL. Keep only the headers needed for scheduling.
+function logRequestError(response) {
+  const headers = {};
+  for (const key of ['retry-after', 'x-ratelimit-remaining', 'x-ratelimit-reset']) {
+    if (response?.headers.has(key)) headers[key] = response.headers.get(key);
+  }
+  return new RequestError('CI log unavailable', response?.status ?? 0, {
+    request: { method: 'GET', url: '', headers: {} }, response: { headers },
+  });
+}
+
+export async function readJobEvidence(read) {
+  try {
+    const log = await read();
+    return typeof log === 'string' ? { ...extractEvidence(log), bytes: Buffer.byteLength(log), truncated: false } : log;
+  } catch (error) {
+    // Missing or expired logs cannot be recovered by retrying the same download.
+    if (error?.name === 'HttpError' && ![404, 410].includes(error.status)) throw error;
+    return { chunks: ['日志下载失败或不可用；不得推断日志内容。'], available: false, bytes: 0, lines: 0, selectedLines: 0, matches: 0 };
+  }
 }
 
 export function planJobEvidence(files, log, job) {

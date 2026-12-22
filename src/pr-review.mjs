@@ -181,8 +181,9 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
       return total + Math.max(Number.isSafeInteger(result.candidateCount) ? result.candidateCount : confirmed, confirmed);
     }, 0);
     const errors = new Map();
-    let retryableVerificationFailures = 0;
+    let retryableVerificationFailures = 0, timeoutFailures = 0;
     for (const result of leaves) if (result && !result.complete && result.failure) {
+      if (result.failure.code === 'timeout') timeoutFailures++;
       const label = `${result.failure.phase === 'verification' ? '候选复核：' : ''}${reviewFailureLabel(result.failure.code)}`;
       errors.set(label, (errors.get(label) || 0) + 1);
       if (result.failure.phase === 'verification' && result.failure.code === 'model_error' && result.pendingVerification?.findings?.length) {
@@ -201,7 +202,7 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
     return { body, failures, pending, batches: results.length, completed, findings: merged.length, reviewFindings: merged, changeOverview,
       candidateCount, verificationFiltered: Math.max(0, candidateCount - merged.length), partial, reviewedFiles, partialFiles,
       pendingFiles, totalFiles, failureSummary: [...errors].map(([label, count]) => ({ label, count })),
-      retryableVerificationFailures, cancelled,
+      retryableVerificationFailures, timeoutFailures, cancelled,
       providerFailure: providerFailure && (providerFailure === 'authentication' ? 'authentication' : 'unavailable') };
   };
   async function runBatch(batch, index, previous = results[index], depth = 0, branch = '', checkpoint = async (value, notify = true) => {
@@ -239,7 +240,8 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
     let best = savedPending ? { overview: savedPending.overview || [], findings: savedPending.findings || [],
       complete: Boolean(savedPending.generationComplete), usable: true, reasons: [] } : null;
     let feedback = '', failure = savedPending?.generationFailure || savedPending?.failure || { phase: 'generation', code: 'invalid_response' };
-    let tokenStep = 0, correctionRetries = 0, transientRetries = 0, extendedTimeoutUsed = false, attempt = 0;
+    const timedOut = previous?.failure?.code === 'timeout';
+    let tokenStep = 0, correctionRetries = 0, transientRetries = 0, extendedTimeoutUsed = timedOut, attempt = 0;
     let candidateCount = Math.max(previous?.candidateCount || 0, previous?.findings?.length || 0);
     const unchangedContext = repositoryContextForBatch(batch, repositoryContext);
     const descriptionBlock = description ? `<pr_description>\n${description}\n</pr_description>\n` : '';
@@ -309,7 +311,7 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
       // Save candidates before waiting for a verification slot. A restart must resume verification directly.
       if (!savedPending) await checkpoint(pending, false);
       let verified = false;
-      let verifyTokenStep = 0, verifyRetries = 0, verifyExtendedTimeout = false, verifyAttempt = 0;
+      let verifyTokenStep = 0, verifyRetries = 0, verifyExtendedTimeout = timedOut && !!savedPending, verifyAttempt = 0;
       while (!verified && await canDispatch()) {
         verifyAttempt++;
         try {
@@ -383,8 +385,8 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
              Date.now() - started < maxDurationMs) {
         const index = todo[attempted++];
         await runBatch(plan.batches[index], index);
-        // Count dispatched roots so both slots wait on the same decision before starting a fifth.
-        if (shouldYield && attempted % 4 === 0 && todo.length - attempted >= 8 && !providerFailure && !cancelled && !yielded) {
+        // Both slots share the decision, and the peer already in flight gets to finish.
+        if (shouldYield && attempted % 2 === 0 && todo.length - attempted >= 4 && !providerFailure && !cancelled && !yielded) {
           yieldCheck ??= shouldYield();
           yielded = await yieldCheck;
           yieldCheck = undefined;

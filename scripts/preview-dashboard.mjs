@@ -49,7 +49,7 @@ function sampleHistory(now) {
       const requests = kind === 'pr' ? batches + pick(4) : 1 + pick(3);
       const inputTokens = requests * (1800 + pick(7200));
       const outputTokens = requests * (300 + pick(1100));
-      const firstStartedAt = createdAt + requests * 4200;
+      const firstStartedAt = createdAt + Math.min((updatedAt - createdAt) * 0.8, requests * (volume >= 10 ? 31000 : 4200));
       rows.push({
         repository, kind, status: 'done', createdAt, updatedAt,
         timingTracked: true, queuedAt: createdAt, firstStartedAt, executionMs: updatedAt - firstStartedAt,
@@ -67,11 +67,11 @@ function sampleJobs(now, activeWorkers, count) {
   const rows = sampleHistory(now);
   rows.push(
     { repository: repositories[0], kind: 'pr', status: 'paused', createdAt: now - 47 * minute,
-      updatedAt: now - 12 * minute, reason: 'verification_retry_exhausted' },
+      updatedAt: now - 12 * minute, reason: 'model_timeout_exhausted', timeoutRetries: 1 },
     { repository: repositories[1], kind: 'ci', status: 'paused', createdAt: now - 81 * minute,
       updatedAt: now - 68 * minute, summary: { unfinished: 2 } },
     { repository: repositories[2], kind: 'pr', status: 'paused', createdAt: now - 180 * minute,
-      updatedAt: now - 164 * minute, reason: 'worker_error' },
+      updatedAt: now - 164 * minute, reason: 'github_write_uncertain', githubFailure: { category: 'unavailable' } },
   );
   for (let i = 0; i < count; i++) {
     const kind = i % 3 === 1 ? 'ci' : 'pr';
@@ -95,7 +95,9 @@ function sampleJobs(now, activeWorkers, count) {
         job.yieldedAt = job.queuedAt;
         job.summary = { completed: 3, batches: 12 };
       } else {
-        job.reason = 'provider_retry_scheduled';
+        job.reason = 'github_retry_scheduled';
+        job.githubFailure = { category: 'rate_limit' };
+        job.githubRetries = 1;
         job.notBefore = now + 2 * minute;
       }
     }
@@ -116,7 +118,7 @@ async function sampleSnapshot(state) {
   const rows = state === 'empty' ? [] : sampleJobs(now, activeWorkers, busy ? 60 : 10);
   const snapshot = await createDashboardSnapshot({
     queue: { store: { entries: async () => rows } }, now, uptimeSeconds: cooldown ? 480 : 293820 + process.uptime(),
-    activeWorkers, queueWorkers: 5, modelConcurrency: 8,
+    activeWorkers, queueWorkers: 6, modelConcurrency: 8,
     modelStats: {
       modelWindowSeconds: cooldown ? 480 : 3600,
       modelRequests: rows.length ? 128 : 0, modelTimeouts: rows.length ? 2 : 0,

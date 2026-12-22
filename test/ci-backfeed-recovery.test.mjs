@@ -39,7 +39,7 @@ function fixture({reviews=true, name='Quality Gate'}={}) {
     relation:'无法确定',basis:'只有失败状态',suggestion:'查看原始日志',verification:'核对失败步骤',limitations:'未执行代码',kind:'unknown',evidence:[]});}};
   f.review=createCiReviewer({modelClient:f.client,state:f.ciState,
     botLogin:'reviewer[bot]',backfeedState:f.state,readJobLog:async()=>{f.logReads++;f.afterRead();return f.log;}});
-  f.deliver=run=>f.review({octokit:f.octokit,payload:{repository:{owner:{login:'org'},name:'repo',full_name:'org/repo'},workflow_run:structuredClone(run||f.run)}});
+  f.deliver=(run,job)=>f.review({octokit:f.octokit,job,payload:{repository:{owner:{login:'org'},name:'repo',full_name:'org/repo'},workflow_run:structuredClone(run||f.run)}});
   f.advance=(attempt,conclusion)=>{Object.assign(f.run,{run_attempt:attempt,conclusion});f.latest=structuredClone(f.run);};
   return f;
 }
@@ -127,6 +127,47 @@ test('a provider failure exits before saving or publishing a CI conclusion and a
   assert.equal((await f.deliver()).status, 'done');
   assert.equal(f.updates.length, 1);
 });
+
+test('a temporary restricted log failure does not publish or cache an unknown gate status', async () => {
+  const f = fixture();
+  f.afterRead = () => { throw Object.assign(new Error(), { name: 'HttpError', status: 503, request: { method: 'GET' } }); };
+  await assert.rejects(f.deliver(), { status: 503 });
+  assert.equal(f.updates.length, 0);
+  assert.equal((await f.state.entries()).length, 0);
+  f.afterRead = () => {};
+  assert.equal((await f.deliver()).status, 'done');
+  assert.match(f.reviews[0].body, /扫描执行失败/);
+  assert.equal(f.calls, 0);
+});
+
+for (const recovers of [true, false]) {
+  test(`CI timeout schedules one delayed retry of only the unfinished chunk (recovers=${recovers})`, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+    const f = fixture({ name: 'Unit tests' });
+    f.client.configured = true;
+    f.log = { available: true, chunks: ['L1: first', 'L2: second'] };
+    const complete = f.client.generateReview, calls = [];
+    f.client.generateReview = async ({ input, timeoutMs }) => {
+      calls.push([input.includes('L1: first') ? 'first' : 'second', timeoutMs]);
+      if (input.includes('L2: second') && (!recovers || calls.length < 4)) throw new DOMException('deadline', 'TimeoutError');
+      return complete();
+    };
+    const job = await f.deliver();
+    assert.equal(job.status, 'queued');
+    assert.equal(job.reason, 'model_timeout_scheduled');
+    assert.equal(job.notBefore, 1_300_000);
+    assert.equal(f.updates.length, 0);
+    assert.equal((await f.state.entries()).length, 0);
+    t.mock.timers.tick(300_000);
+    const outcome = await f.deliver(f.run, job);
+    assert.deepEqual(calls, [['first', undefined], ['second', undefined], ['second', 300000], ['second', 300000]]);
+    assert.equal(outcome.status, recovers ? 'done' : 'paused');
+    assert.equal(outcome.reason, recovers ? undefined : 'model_timeout_exhausted');
+    assert.equal(outcome.summary.unfinished, recovers ? 0 : 1);
+    assert.equal(f.updates.length, 1);
+    assert.equal(f.reviews[0].body.includes('CI 分析尚未完成'), !recovers);
+  });
+}
 
 test('success replaces all older attempts of this run, preserving other CI and real PR findings',async()=>{
   const f=fixture();

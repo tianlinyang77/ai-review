@@ -9,6 +9,8 @@ import { createModelUsageMeter } from '../src/model-usage.mjs';
 import { ReviewQueue, ReviewState, limitModelConcurrency } from '../src/review-state.mjs';
 import { reviewPrBatches } from '../src/pr-review.mjs';
 import { createDashboardSnapshot } from '../src/dashboard.mjs';
+import { App, Octokit, RequestError } from 'octokit';
+import { githubRetryDecision, reviewOctokitOptions } from '../src/retry-policy.mjs';
 
 async function fixture(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'review-dispatch-'));
@@ -23,6 +25,84 @@ async function drained(dispatcher) {
     await setImmediate();
   }
 }
+
+function githubError(status, method = 'GET', headers = {}, url = '/private-path') {
+  return new RequestError('private-message', status, {
+    request: { method, url, headers: { authorization: 'private-authorization' } },
+    response: { headers, data: 'private-body' },
+  });
+}
+
+test('GitHub worker retries respect rate limits, but do not replay ambiguous writes or permanent failures', () => {
+  const now = 1_000_000;
+  const decide = error => githubRetryDecision({}, error, now);
+  assert.equal(decide(githubError(403, 'GET', { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1400' })).notBefore, 1400000);
+  assert.equal(decide(githubError(429, 'GET', { 'retry-after': '120' })).notBefore, 1120000);
+  assert.equal(decide(githubError(503, 'POST', {}, '/app/installations/8/access_tokens')).status, 'queued');
+  assert.equal(decide(githubError(503, 'POST')).reason, 'github_write_uncertain');
+  assert.equal(decide(githubError(502, 'PATCH')).reason, 'github_write_uncertain');
+  for (const code of [400, 401, 403, 404, 422]) {
+    assert.equal(decide(githubError(code)).reason, 'github_request_failed');
+  }
+  assert.equal(decide(Object.assign(new Error(), { status: 503 })), null);
+  const snapshot = Object.assign(new Error('unavailable', { cause: githubError(503) }), { code: 'snapshot_unavailable' });
+  assert.equal(decide(snapshot).githubFailure.category, 'unavailable');
+  assert.equal(githubRetryDecision({ githubRetries: 18 }, snapshot).reason, 'github_retry_exhausted');
+});
+
+test('Octokit installation reads return transient failure to the queue after one HTTP attempt', async () => {
+  let calls = 0;
+  const app = new App({ appId: 123, privateKey: 'synthetic', Octokit: Octokit.defaults(options => {
+    const config = reviewOctokitOptions(options);
+    if (!options.auth.installationId) return config;
+    return { ...config, auth: undefined, authStrategy: undefined, request: { fetch: async () => {
+      calls++;
+      return new Response('offline', { status: 503 });
+    } } };
+  }) });
+  const client = await app.getInstallationOctokit(42);
+  await assert.rejects(client.rest.pulls.get({ owner: 'demo', repo: 'test', pull_number: 1 }),
+    error => githubRetryDecision({}, error)?.reason === 'github_retry_scheduled');
+  assert.equal(calls, 1);
+});
+
+test('GitHub read failure releases the CI recovery lane and uses disk delay across a restart', async t => {
+  const { queue, dir } = await fixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const errors = [];
+  t.mock.method(console, 'error', line => errors.push(line));
+  let attempts = 0;
+  const service = queue => createReviewDispatcher({ queue, workers: 1,
+    meter: createModelUsageMeter(limitModelConcurrency({}, 1)),
+    async reviewWorkflowRun() {
+      if (++attempts === 1) throw githubError(503);
+      return { status: 'done' };
+    } });
+  const id = await queue.enqueue({ kind: 'ci', runConclusion: 'success' });
+  const first = service(queue);
+  await first.dispatch();
+  await drained(first);
+  const waiting = await queue.get(id);
+  assert.equal(waiting.githubRetries, 1);
+  assert.equal(waiting.notBefore, 1060000);
+  assert.equal(waiting.reason, 'github_retry_scheduled');
+  assert.doesNotMatch(JSON.stringify([waiting, errors]), /private-/);
+  assert.match(errors[0], /unavailable/);
+  const restarted = new ReviewQueue(dir);
+  await restarted.recover();
+  const next = service(restarted);
+  t.mock.timers.tick(59999);
+  await next.dispatch();
+  assert.equal(attempts, 1);
+  t.mock.timers.tick(1);
+  await next.dispatch();
+  await drained(next);
+  const done = await restarted.get(id);
+  assert.equal(done.firstStartedAt, waiting.firstStartedAt);
+  assert.equal(done.status, 'done');
+  assert.equal(done.reason, undefined);
+  assert.equal(attempts, 2);
+});
 
 test('five busy PRs leave one success-only CI lane and preserve skipped job history', async t => {
   const { queue } = await fixture(t);
@@ -123,14 +203,14 @@ test('502 defers the PR on disk, keeps the completed batch, restores after resta
   assert.equal(calls[2], calls[1]);
 });
 
-test('a sustained 80 minute 502 outage allows only real probes and resumes after recovery', async t => {
+test('a sustained 218 minute 502 outage allows only real probes and resumes after recovery', async t => {
   const now = 1_000_000;
   t.mock.timers.enable({ apis: ['Date'], now });
   const { queue } = await fixture(t);
   let attempts = 0;
   const adapter = { async generateReview() {
     attempts++;
-    if (Date.now() < now + 80 * 60000) throw Object.assign(new Error(), { status: 502 });
+    if (Date.now() < now + 218 * 60000) throw Object.assign(new Error(), { status: 502 });
     return 'ok';
   } };
   const meter = createModelUsageMeter(limitModelConcurrency(adapter, 8, { log() {} }));
@@ -138,14 +218,14 @@ test('a sustained 80 minute 502 outage allows only real probes and resumes after
     async reviewWorkflowRun() { await meter.client.generateReview({ stage: 'ci' }); return { status: 'done' }; } });
   const ids = [];
   for (let i = 0; i < 5; i++) ids.push(await queue.enqueue({ kind: 'ci', runConclusion: 'failure' }));
-  while (Date.now() < now + 80 * 60000) {
+  while (Date.now() < now + 218 * 60000) {
     await dispatcher.dispatch();
     await drained(dispatcher);
     const { retryAt } = dispatcher.runtime().modelPressure;
     assert.ok(retryAt > Date.now());
     t.mock.timers.setTime(retryAt);
   }
-  assert.ok(attempts <= 24);
+  assert.ok(attempts <= 48);
   const before = attempts;
   for (const id of ids) assert.equal((await queue.get(id)).status, 'queued');
   await dispatcher.dispatch();
@@ -187,7 +267,7 @@ test('a large PR can yield repeatedly without resetting its first start or repea
   assert.equal(paused.status, 'queued');
   assert.equal(paused.reason, 'pr_yielded');
   assert.equal(paused.createdAt, 1_000_000);
-  assert.equal(paused.summary.completed, 4);
+  assert.equal(paused.summary.completed, 2);
   assert.equal(paused.firstStartedAt, 1_000_200);
   assert.equal((await queue.next()).id, small);
   t.mock.timers.tick(100);

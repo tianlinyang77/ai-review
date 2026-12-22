@@ -102,10 +102,11 @@
         <span>PR 待首次启动<i data-icon="chevron"></i></span><strong id="waitingFirst">—</strong>
         <small id="firstLongest"></small>
       </button>
-      <div>
-        <span>PR 首次排队 P90</span><strong id="firstP90">—</strong>
+      <button id="waitHistory" aria-haspopup="dialog" title="查看近 24 小时每小时的首次排队时间和样本数">
+        <span>PR 首次排队 P90<i data-icon="chevron"></i></span><strong id="firstP90">—</strong>
         <small id="firstSample"></small>
-      </div>
+        <small id="waitSpark" hidden></small>
+      </button>
       <div>
         <span title="已结束请求等待本服务模型并发名额的时间">模型等待 P90</span><strong id="modelP90">—</strong>
         <small id="modelSample"></small>

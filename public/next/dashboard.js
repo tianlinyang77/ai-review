@@ -263,11 +263,30 @@ function renderLatency() {
   $('firstLongest').textContent='当前最长等待 '+waitTime(l.oldestFirstWaitSeconds);
   $('firstP90').textContent=waitTime(l.p90FirstWaitSeconds);
   $('firstSample').textContent=l.firstStarts==null?'—':`近 1 小时 · ${fmt(l.firstStarts)} 条 PR · P50 ${waitTime(l.p50FirstWaitSeconds)}`;
+  $('waitHistory').disabled=$('waitSpark').hidden=!l.hourly;
+  if (l.hourly) {
+    const max=Math.max(1,...l.hourly.map(b=>b.p90FirstWaitSeconds));
+    const bars=l.hourly.map((b,i)=>{
+      if (!b.firstStarts) return '';
+      const h=Math.max(2,16*b.p90FirstWaitSeconds/max);
+      return `<rect x="${i*5}" y="${16-h}" width="3" height="${h}" rx="1"/>`;
+    }).join('');
+    $('waitSpark').innerHTML=bars?`近 24 小时<svg viewBox="0 0 120 16" fill="currentColor" aria-hidden="true">${bars}</svg>`:'近 24 小时暂无样本';
+  }
   $('modelP90').textContent=waitTime(l.p90ModelWaitSeconds);
   $('modelSample').textContent=l.modelRequests==null?'—':`本进程${modelWindow} · ${fmt(l.modelRequests)} 次请求`;
   $('timeoutRate').textContent=timeoutRate(l);
   $('timeoutSample').textContent=l.modelRequests?`${modelWindow} · 超时 ${fmt(l.modelTimeouts)} / ${fmt(l.modelRequests)} 次`:'暂无已结束请求';
 }
+$('waitHistory').onclick=()=>{
+  const rows=snapshot.latency.hourly.slice().reverse();
+  const total=rows.reduce((n,b)=>n+b.firstStarts,0);
+  const max=Math.max(...rows.map(b=>b.p90FirstWaitSeconds));
+  showDialog('PR 首次排队 · 近 24 小时',`<p>共 ${fmt(total)} 条 PR 任务首次启动，按启动时间分组。无样本的时段不计算 P90。</p>
+    <div class="wait-history" tabindex="0"><table><thead><tr><th>时段起点（北京）</th><th>样本数</th><th>排队 P90</th></tr></thead>
+    <tbody>${rows.map(b=>`<tr><td title="${clock(b.startAt)} – ${clock(b.endAt)}">${shortTime(b.startAt)}</td><td>${fmt(b.firstStarts)}</td>
+      <td>${waitTime(b.p90FirstWaitSeconds)}${b.firstStarts?meter(b.p90FirstWaitSeconds,max):''}</td></tr>`).join('')}</tbody></table></div>`);
+};
 function renderUsage() {
   const u=usage();
   const pr=snapshot.usage.kinds.find(k=>k.kind==='pr'),ci=snapshot.usage.kinds.find(k=>k.kind==='ci');
@@ -321,7 +340,10 @@ function taskProgress(job) {
   if (job.status==='running' && p.total) return `<div class="progress">${meter(p.completed,p.total)}${fmt(p.completed)} / ${fmt(p.total)} 批</div>`;
   if(job.status==='paused') return escape(job.reason || '等待复查');
   if(job.status==='done') return job.kind==='pr' ? `报告 ${fmt(p.findings)} 条问题` : '处理完成';
-  if(phase(job)==='backoff') return `最早重试 ${clock(job.retryAt).slice(11)}`;
+  if(job.status==='queued' && job.retryAt) {
+    const next=phase(job)==='backoff'?`最早重试 ${clock(job.retryAt).slice(11)}`:'已到重试时间，等待调度';
+    return `${escape(job.reason || '自动重试')}<small>${next}</small>`;
+  }
   if(job.yielded) return p.total ? `已保存 ${p.completed} / ${p.total} 批` : '已保存审查进度';
   if(job.reason) return escape(job.reason);
   if(job.status==='queued')return '等待调度';
@@ -331,7 +353,15 @@ function taskProgress(job) {
 function openJob(job) {
   const p=job.progress, t=job.timing;
   const items=[['仓库',job.repository],['类型',job.kind==='pr'?'PR 审查':'CI 任务'],['状态',taskState(job)],['首次入队',clock(job.createdAt)],['最近变化',clock(job.updatedAt)]];
-  if (job.status==='queued' && job.retryAt) items.push(['最早重试',clock(job.retryAt)]);
+  if (job.retries) {
+    const labels={github:'GitHub',timeout:'模型超时',provider:'模型通道',verification:'候选复核'};
+    const counts=Object.entries(labels).filter(([k])=>job.retries[k]).map(([k,v])=>`${v} ${fmt(job.retries[k])} 次`);
+    items.push(['已安排重试',counts.join(' · ')]);
+  }
+  if (job.status==='queued' && job.retryAt) {
+    const remaining=(Date.parse(job.retryAt)-Date.parse(snapshot.generatedAt))/1000;
+    items.push(['最早重试',clock(job.retryAt)],['距重试时间',remaining>0?`${waitTime(remaining)}（截至 ${clock(snapshot.generatedAt).slice(11)}）`:'已到期，等待调度']);
+  }
   if (p.total) items.push(['已完成批次',`${p.completed} / ${p.total}`],['失败批次',p.failures]);
   if (job.kind==='pr' && job.status==='running' && p.completed>=4 && p.completed<p.total && !p.failures && t?.executionSeconds) {
     const remaining = t.executionSeconds * (p.total-p.completed) / p.completed;
@@ -374,10 +404,14 @@ function renderQueue() {
   $('recentCount').textContent=snapshot.jobs.length;
   $('pausedCount').textContent=fmt(snapshot.attentionJobs.length);
   const a=snapshot.attentionSummary;
-  $('queueNote').hidden=queueTab==='active';
-  $('queueNote').textContent=queueTab==='paused'?
-    `累计暂停记录 · PR 未完成 ${fmt(a.prFailed+a.prPending+a.verificationExhausted)} · CI 未完成 ${fmt(a.ciUnfinished)} · 执行异常 ${fmt(a.workerError)} · 其他 ${fmt(a.other)}`:
-    '按最近更新时间展示最新 50 条任务，包含已跳过和已过期的记录。';
+  const pendingRetries=snapshot.activeJobs.filter(j=>j.status==='queued' && j.retryAt).length;
+  const runningRetries=snapshot.activeJobs.filter(j=>j.status==='running' && j.retries).length;
+  $('queueNote').hidden=queueTab==='active' && !pendingRetries && !runningRetries;
+  $('queueNote').textContent={
+    active:`自动恢复 · 等待重试 ${fmt(pendingRetries)} 条 · 重试后执行中 ${fmt(runningRetries)} 条 · 到达最早重试时间后还需等待调度`,
+    paused:`累计暂停记录 · GitHub 异常 ${fmt(a.githubError ?? 0)} · 模型异常 ${fmt(a.modelError ?? 0)} · PR 未完成 ${fmt(a.prFailed+a.prPending+a.verificationExhausted)} · CI 未完成 ${fmt(a.ciUnfinished)} · 执行异常 ${fmt(a.workerError)} · 其他 ${fmt(a.other)}`,
+    recent:'按最近更新时间展示最新 50 条任务，包含已跳过和已过期的记录。',
+  }[queueTab];
   $('match').textContent=`共 ${fmt(items.length)} 条`;
   $('clear').hidden=!(kind!=='all'||status!=='all'||query);
   $('pageInfo').textContent=`${pageNo} / ${pages}`;

@@ -2,6 +2,10 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 const usageContext = new AsyncLocalStorage();
 
+export function currentModelTask() {
+  return usageContext.getStore()?.task;
+}
+
 function tokenCount(value) {
   return Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
@@ -65,8 +69,9 @@ export function createModelUsageMeter(client) {
         modelRequests: tokenCount(previousTiming?.modelRequests),
         modelTimeouts: tokenCount(previousTiming?.modelTimeouts),
       };
+      const context = { usage, timing, task: Symbol() };
       return {
-        run(task) { return usageContext.run({ usage, timing }, task); },
+        run(task) { return usageContext.run(context, task); },
         snapshot() { return { ...usage }; },
         timing() { return { ...timing }; },
       };

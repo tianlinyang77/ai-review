@@ -55,6 +55,13 @@ body { container-type: inline-size; }
 .latency strong { margin-inline-start: auto; font-size: 18px; font-weight: 640; }
 .latency button:hover :is(span,strong,.icon) { color: var(--brand); }
 .latency small, .job-table small { flex-basis: 100%; font-size: 12px; color: var(--dim); text-wrap: balance; word-break: keep-all; }
+#waitSpark { display: flex; align-items: center; gap: 8px; color: var(--brand); }
+#waitSpark svg { width: min(50%,120px); height: 16px; }
+.wait-history { overflow-y: auto; max-height: 55vh; }
+.wait-history :is(th,td) { padding: 7px 3px; font-size: 12px; }
+.wait-history th { position: sticky; top: 0; }
+.wait-history tr > :nth-child(2) { width: 18%; text-align: center; }
+.wait-history progress { display: block; width: 100%; margin-top: 2px; height: 4px; }
 .queue-top { padding: 17px var(--pad) 5px; }
 .filters { gap: 10px; }
 input, select, .search { min-width: 0; }

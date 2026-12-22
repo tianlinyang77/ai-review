@@ -1,5 +1,5 @@
 import { hasReportedUsage } from './model-usage.mjs';
-import { providerRetryDecision, verificationRetryDecision } from './retry-policy.mjs';
+import { githubRetryDecision, providerRetryDecision, verificationRetryDecision } from './retry-policy.mjs';
 
 const isRecovery = job => job.kind === 'ci' && job.runConclusion === 'success';
 const isFirstPr = job => job.kind !== 'ci' && !job.updatedAt;
@@ -24,8 +24,9 @@ export function createReviewDispatcher({ queue, workers, meter, reviewPullReques
     } catch (error) {
       if (error.providerFailure) result = { providerFailure: error.providerFailure };
       else {
-        console.error(`[Review queue] error=${error.name || 'Error'}`);
-        result = { status: 'paused', reason: 'worker_error' };
+        result = githubRetryDecision(job, error) ?? { status: 'paused', reason: 'worker_error' };
+        console.error('[Review queue] ' + JSON.stringify({ job: job.id, kind: job.kind ?? 'pr',
+          reason: result.reason, ...result.githubFailure, retryAt: result.notBefore }));
       }
     }
     const { providerFailure, yielded, ...outcome } = result;

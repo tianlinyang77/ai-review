@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { createDashboardSnapshot, dashboardAuthorized, loadDashboardAssets } from '../src/dashboard.mjs';
 import { ReviewQueue } from '../src/review-state.mjs';
+import { githubRetryDecision, modelTimeoutDecision, providerRetryDecision, verificationRetryDecision } from '../src/retry-policy.mjs';
 
 const now = Date.parse('2026-03-02T06:34:56.000Z');
 const hour = 3_600_000;
@@ -211,4 +212,79 @@ test('PR wait percentiles use all first claims in the last hour, excluding legac
   assert.equal(result.latency.p90FirstWaitSeconds, 8);
   assert.equal(result.activeJobs.find(j=>j.status==='queued').timing, null);
   assert.equal(result.latency.p90ModelWaitSeconds, null);
+  const { hourly } = result.latency;
+  assert.equal(hourly.length, 24);
+  assert.deepEqual(hourly.at(-1), {
+    startAt: new Date(now - hour).toISOString(), endAt: result.generatedAt, firstStarts: 10, p90FirstWaitSeconds: 8,
+  });
+  assert.equal(hourly.at(-2).firstStarts, 1);
+  assert.equal(hourly.at(-2).p90FirstWaitSeconds, 23 * 3600);
+  assert.ok(hourly.slice(0, -2).every(h => h.firstStarts === 0 && h.p90FirstWaitSeconds === null));
+});
+
+test('hourly waits include actual zero waits and omit out-of-window first claims', async t => {
+  const queue = await fixture(t, [
+    { status: 'done', timingTracked: true, createdAt: now - day, firstStartedAt: now - day },
+    { status: 'stale', timingTracked: true, createdAt: now - day + 1, firstStartedAt: now - day + 1 },
+    { status: 'running', timingTracked: true, createdAt: now, firstStartedAt: now + 1, startedAt: now + 1 },
+  ]);
+  const { latency } = await createDashboardSnapshot({ queue, now });
+  assert.deepEqual(latency.hourly[0], {
+    startAt: new Date(now - day).toISOString(), endAt: new Date(now - day + hour).toISOString(),
+    firstStarts: 1, p90FirstWaitSeconds: 0,
+  });
+  assert.ok(latency.hourly.slice(1).every(h => h.firstStarts === 0 && h.p90FirstWaitSeconds === null));
+});
+
+test('scheduled GitHub retries expose time and safe labels, then clear the pending reason on claim', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const queue = await fixture(t, []);
+  await queue.enqueue({ pullNumber: 7 });
+  const job = await queue.claimNext();
+  const { status, ...fields } = githubRetryDecision(job, {
+    name: 'HttpError', status: 429, request: { method: 'GET', url: 'private-url' },
+    response: { headers: { 'retry-after': '60' }, body: 'private-body' },
+  });
+  await queue.update(job, status, fields);
+  const waiting = await createDashboardSnapshot({ queue });
+  assert.doesNotMatch(JSON.stringify(waiting), /private-|githubFailure/);
+  assert.equal(waiting.totals.attention, 0);
+  const [row] = waiting.activeJobs;
+  assert.match(row.reason, /GitHub 限流.*自动重试/);
+  assert.equal(row.retryAt, new Date(now + 60000).toISOString());
+  assert.equal(row.timing.queuedSeconds, null);
+  assert.deepEqual(row.retries, { github: 1, provider: 0, timeout: 0, verification: 0 });
+  t.mock.timers.tick(60000);
+  await queue.claimNext();
+  const [running] = (await createDashboardSnapshot({ queue })).activeJobs;
+  assert.equal(running.status, 'running');
+  assert.equal(running.reason, null);
+  assert.equal(running.retryAt, null);
+  assert.equal(running.retries.github, 1);
+});
+
+test('GitHub writes, exhausted retries and active model recovery remain distinct in dashboard records', async t => {
+  const queue = await fixture(t, [
+    { status: 'paused', reason: 'github_write_uncertain', githubFailure: { category: 'private-error' } },
+    { status: 'paused', reason: 'github_request_failed', githubFailure: { category: 'forbidden' } },
+    githubRetryDecision({ githubRetries: 18 }, { name: 'HttpError', status: 503, request: { method: 'GET' } }, now),
+    { timeoutRetries: 1, ...modelTimeoutDecision({ timeoutRetries: 1 }, now) },
+    providerRetryDecision({ providerRetries: 48 }, 'unavailable', now, now),
+    verificationRetryDecision({ retryCount: 3 }, { now }),
+    { status: 'paused', reason: 'worker_error' },
+    modelTimeoutDecision({}, now),
+  ].map((row,i) => ({ ...row, pullNumber: i+1, createdAt: now-i })));
+  const snapshot = await createDashboardSnapshot({ queue, now });
+  assert.doesNotMatch(JSON.stringify(snapshot), /private-error/);
+  const { activeJobs, attentionJobs, attentionSummary } = snapshot;
+  assert.match(activeJobs[0].reason, /模型请求超时.*自动续审/);
+  assert.equal(activeJobs[0].retries.timeout, 1);
+  assert.equal(attentionSummary.githubError, 3);
+  assert.equal(attentionSummary.modelError, 2);
+  assert.equal(attentionSummary.workerError, 1);
+  assert.equal(Object.values(attentionSummary).reduce((sum, n) => sum + n, 0), attentionJobs.length);
+  assert.match(attentionJobs[0].nextStep, /避免重复发布/);
+  assert.match(attentionJobs[1].reason, /访问受限/);
+  assert.ok(attentionJobs.slice(2,6).every(row => row.reason.includes('已用尽')));
+  assert.equal(attentionJobs[5].retries.verification, 3);
 });

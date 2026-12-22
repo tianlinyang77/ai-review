@@ -1,15 +1,16 @@
 import { isProviderFailure, reviewErrorCode } from './review-errors.mjs';
+import { currentModelTask } from './model-usage.mjs';
 
 const modelWindowMs = 60 * 60 * 1000;
 
 // PR generation, verification and CI share a single upstream in this process.
 // A probe is the next real request. Never spend tokens on synthetic health checks.
 export function limitModelConcurrency(client, limit = 2, { log = console.log } = {}) {
-  const waiting = [];
+  const owners = [], waiting = [];
   const observingSince = Date.now();
   const completed = [];
-  let active = 0, retryAt = 0, backoffMs = 0, probing = false;
-  const pressure = () => ({ active, waiting: waiting.length, retryAt, probing });
+  let retryAt = 0, backoffMs = 0, probing = false;
+  const pressure = () => ({ active: owners.length, waiting: waiting.length, retryAt, probing });
 
   function expireRequests(now) {
     let expired = 0;
@@ -40,7 +41,7 @@ export function limitModelConcurrency(client, limit = 2, { log = console.log } =
 
   async function request({ onTransport, ...options }, waitMs) {
     const started = Date.now();
-    const event = { stage: options.stage, waitMs, active, waiting: waiting.length, code: 'ok' };
+    const event = { stage: options.stage, waitMs, active: owners.length, waiting: waiting.length, code: 'ok' };
     try {
       const result = await client.generateReview(options);
       if (probing) retryAt = backoffMs = 0;
@@ -71,32 +72,36 @@ export function limitModelConcurrency(client, limit = 2, { log = console.log } =
       for (const entry of waiting.splice(0)) entry.reject(cooldownError());
       return;
     }
-    while (waiting.length && active < (retryAt ? 1 : limit)) {
-      active++;
-      waiting.shift().resolve();
+    while (waiting.length && owners.length < (retryAt ? 1 : limit)) {
+      // Preserve FIFO within each tier. A task's oldest waiter regains priority as its last slot frees.
+      const first = waiting.findIndex(({ task }) => !task || !owners.includes(task));
+      const [entry] = waiting.splice(Math.max(0, first), 1);
+      owners.push(entry.task);
+      entry.resolve();
     }
   }
 
   async function generateReview(options) {
     const queuedAt = Date.now();
     if (retryAt > queuedAt) throw cooldownError();
-    const queued = active >= (retryAt ? 1 : limit);
-    if (queued) await new Promise((resolve, reject) => waiting.push({ resolve, reject }));
-    else active++;
+    const task = currentModelTask();
+    const queued = owners.length >= (retryAt ? 1 : limit);
+    if (queued) await new Promise((resolve, reject) => waiting.push({ task, resolve, reject }));
+    else owners.push(task);
     try {
       const waitMs = Date.now() - queuedAt;
       probing = Boolean(retryAt);
       if (queued && options.isCurrent) {
         let current;
         try { current = await options.isCurrent(); }
-        catch { throw Object.assign(new Error('Snapshot unavailable'), { code: 'snapshot_unavailable' }); }
+        catch (cause) { throw Object.assign(new Error('Snapshot unavailable', { cause }), { code: 'snapshot_unavailable' }); }
         if (!current) throw Object.assign(new Error('Snapshot changed'), { code: 'snapshot_changed' });
       }
       if (retryAt > Date.now()) throw cooldownError();
       return await request(options, waitMs);
     } finally {
       probing = false;
-      active--;
+      owners.splice(owners.indexOf(task), 1);
       releaseWaiting();
     }
   }

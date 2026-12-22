@@ -7,7 +7,8 @@ import { ReviewState } from '../src/review-state.mjs';
 import {generateCiEvidence,analyzeCiJobs} from '../src/ci-analysis.mjs';
 import {upstreamStatusSignals,summarizeCiJob,resolveCiQuote,decodeCiEvidence} from '../src/ci-summary.mjs';
 import {createModelClient} from '../src/model-client.mjs';
-import {extractEvidence} from '../src/ci-evidence.mjs';
+import {extractEvidence,jobLog} from '../src/ci-evidence.mjs';
+import {githubRetryDecision} from '../src/retry-policy.mjs';
 import {reviewErrorCode} from '../src/review-errors.mjs';
 const evidenceLog='L1: AssertionError: 0.5390625 not greater than or equal to 0.64';
 const result={cause:'精度低于阈值',category:'代码',relation:'无法确定',basis:'只有测试结果',suggestion:'排查精度',verification:'验证同一测试',limitations:'未运行代码',kind:'direct',evidence:[evidenceLog]};
@@ -62,6 +63,66 @@ function evidenceRun(generateReview) {
     log: () => {},
   };
 }
+
+test('temporary CI log errors preserve checkpoints and forward only safe retry information', async t => {
+  const redirect = () => new Response(null, { status: 302, headers: { location: 'https://test.invalid/log?sig=private-url' } });
+  const replies = [
+    () => new Response('private-body', { status: 429, headers: { 'retry-after': '90', 'set-cookie': 'private-header' } }),
+    redirect, () => new Response('private-body', { status: 503 }),
+    redirect, () => { throw new DOMException('private-timeout', 'TimeoutError'); },
+    redirect, () => new Response(new ReadableStream({ start(c) { c.error(new Error('private-stream')); } })),
+  ];
+  t.mock.method(globalThis, 'fetch', async () => replies.shift()());
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'ci-log-resume-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const calls = [];
+  const args = evidenceRun(async ({ input }) => { calls.push(input); return unknown; });
+  args.state = new ReviewState(directory);
+  const log = async () => ({ chunks: [longChunk, evidenceLog], available: true });
+  await analyzeCiJobs({ ...args, readLog: log, maxUnits: 1 });
+  const saved = await args.state.entries();
+  const api = { auth: async () => ({ token: 'private-auth' }) };
+  for (const status of [429, 503, 0, 0]) {
+    await assert.rejects(analyzeCiJobs({ ...args, readLog: () => jobLog(api, 'org', 'repo', 1) }), error => {
+      const decision = githubRetryDecision({}, error, 1000);
+      assert.equal(decision.reason, 'github_retry_scheduled');
+      assert.equal(decision.githubFailure.status, status);
+      if (status === 429) assert.equal(decision.notBefore, 91000);
+      assert.doesNotMatch(JSON.stringify(error) + error.message, /private-|test\.invalid/);
+      return true;
+    });
+    assert.deepEqual(await args.state.entries(), saved);
+  }
+  assert.equal(calls.length, 1);
+  assert.equal((await analyzeCiJobs({ ...args, readLog: log })).complete, 1);
+  assert.equal(calls.length, 2);
+  assert.ok(calls[1].includes(evidenceLog));
+});
+
+test('a denied CI log read stops before inference and preserves the GitHub permission diagnosis', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response('private-403', { status: 403 }));
+  let calls = 0;
+  const args = evidenceRun(async () => { calls++; return unknown; });
+  args.readLog = () => jobLog({ auth: async () => ({ token: 'private-auth' }) }, 'org', 'repo', 1);
+  await assert.rejects(analyzeCiJobs(args), error => {
+    const decision = githubRetryDecision({}, error);
+    assert.equal(decision.reason, 'github_request_failed');
+    assert.equal(decision.githubFailure.category, 'forbidden');
+    assert.doesNotMatch(JSON.stringify(decision), /private-/);
+    return true;
+  });
+  assert.equal(calls, 0);
+});
+
+test('expired CI logs retain the unavailable-log fallback without scheduling a retry', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response('private-404', { status: 404 }));
+  const args = evidenceRun(async () => unknown);
+  args.readLog = () => jobLog({ auth: async () => ({ token: 'private-auth' }) }, 'org', 'repo', 1);
+  const result = await analyzeCiJobs(args);
+  assert.equal(result.pending, 1);
+  assert.match(result.coverage, /日志不完整或不可用/);
+  assert.doesNotMatch(JSON.stringify(result), /private-/);
+});
 
 test('even a splittable CI unit gets only one longer timeout on identical input', async () => {
   for (const succeeds of [true, false]) {

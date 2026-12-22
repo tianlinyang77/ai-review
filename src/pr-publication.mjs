@@ -1,4 +1,6 @@
 import { digest } from './review-state.mjs';
+import { applyPendingCiBackfeeds, ciBackfeedIsCurrent } from './ci-backfeed.mjs';
+import { githubRetryDecision, modelTimeoutDecision } from './retry-policy.mjs';
 import { restrictedCiMessage, safeGateStatus } from './ci-publication.mjs';
 
 const MAX_FILE_ROWS = 20;
@@ -218,6 +220,51 @@ export function buildPrReviewPublication({ pr, files, result, pullNumber = pr?.n
   return { body: `${marker}\n${body}`, comments, marker, fingerprint, safetyFiltered, status: status.label };
 }
 
+export async function finalizePrReview({ job, result, octokit, owner, repo, currentPr, files, botLogin, isCurrent, ciBackfeedState, ciState }) {
+  const { repository, pullNumber } = job;
+  if (result.cancelled || !await isCurrent()) return { status: 'stale' };
+  const summary = { batches: result.batches, completed: result.completed, pending: result.pending,
+    failures: result.failures, findings: result.findings, reviewedFiles: result.reviewedFiles, partial: result.partial };
+  if (result.providerFailure) return { providerFailure: result.providerFailure, summary };
+  if (result.yielded && result.pending) return { yielded: true, summary };
+  const timeout = result.timeoutFailures ? modelTimeoutDecision(job) : null;
+  if (timeout?.status === 'queued') return { ...timeout, summary };
+
+  const publication = await publishPrReview({ octokit, owner, repo, pullNumber, pr: currentPr, files, result, botLogin, isCurrent });
+  if (publication.stale) return { status: 'stale' };
+  try {
+    let preferredReview = Number.isSafeInteger(publication.reviewId) && typeof publication.reviewBody === 'string'
+      ? { id: publication.reviewId, body: publication.reviewBody } : null;
+    const backfeed = await applyPendingCiBackfeeds({ state: ciBackfeedState, successState: ciState, repository, pullNumber,
+      headSha: currentPr.head.sha,
+      apply: async record => {
+        const outcome = await updateReviewWithCiEvidence({ octokit, owner, repo, pullNumber, headSha: currentPr.head.sha,
+          botLogin, run: record.run, result: record.result, restricted: record.restricted,
+          reviewId: preferredReview?.id, reviewBody: preferredReview?.body,
+          isCurrent: async () => await isCurrent() &&
+            await ciBackfeedIsCurrent({ octokit, owner, repo, headSha: currentPr.head.sha, run: record.run }) });
+        if (outcome.integrated && typeof outcome.body === 'string') preferredReview = { id: outcome.reviewId, body: outcome.body };
+        return outcome;
+      } });
+    if (backfeed.applied || backfeed.deferred) {
+      console.log(`[Review] ci-backfeed repository=${repository} pr=${pullNumber} applied=${backfeed.applied} deferred=${backfeed.deferred}`);
+    }
+    await deleteProgressComment({ octokit, owner, repo, pullNumber, headSha: currentPr.head.sha, botLogin });
+  } catch (error) {
+    // Replaying the PR after a published partial review could create a second review with a different fingerprint.
+    const { githubFailure } = githubRetryDecision(job, error) ?? {};
+    console.error('[Review queue] ' + JSON.stringify({ job: job.id, reason: 'review_followup_failed', ...githubFailure }));
+    return { status: 'paused', reason: 'review_followup_failed', summary, githubFailure };
+  }
+
+  console.log(
+    `[Review] ${result.partial ? 'partial' : 'complete'} repository=${repository} pr=${pullNumber} batches=${result.batches} completed=${result.completed} pending=${result.pending} failedBatches=${result.failures}`,
+  );
+  if (timeout) return { ...timeout, summary };
+  return { status: result.retryableVerificationFailures ? 'retry' : result.pending || result.failures ? 'paused' : 'done',
+    retryableVerificationFailures: result.retryableVerificationFailures, summary };
+}
+
 export async function publishPrReview({ octokit, owner, repo, pullNumber, pr, files, result, botLogin, isCurrent = async () => true }) {
   const publication = buildPrReviewPublication({ pr, files, result, pullNumber });
   const reviews = await octokit.paginate(octokit.rest.pulls.listReviews, {
@@ -232,6 +279,7 @@ export async function publishPrReview({ octokit, owner, repo, pullNumber, pr, fi
     pull_number: pullNumber,
     commit_id: pr.head.sha,
     event: 'COMMENT',
+    request: { retries: 0 },
     body: publication.body,
     comments: publication.comments,
   });
@@ -307,7 +355,8 @@ export async function updateReviewWithCiEvidence({ octokit, owner, repo, pullNum
       reviews = await octokit.paginate(octokit.rest.pulls.listReviews, {
         owner, repo, pull_number: pullNumber, per_page: 100,
       });
-    } catch {
+    } catch (error) {
+      if (error.name === 'HttpError') throw error;
       return { integrated: false, reason: 'review_lookup_failed' };
     }
     const prefix = `<!-- github-ai-review:v1:${pullNumber}:${headSha}:`;
@@ -324,7 +373,8 @@ export async function updateReviewWithCiEvidence({ octokit, owner, repo, pullNum
   if (Buffer.byteLength(body, 'utf8') >= 65000 || !await isCurrent()) return { integrated: false, reason: 'stale_or_too_long' };
   try {
     await octokit.rest.pulls.updateReview({ owner, repo, pull_number: pullNumber, review_id: review.id, body });
-  } catch {
+  } catch (error) {
+    if (error.name === 'HttpError') throw error;
     return { integrated: false, reason: 'review_update_failed' };
   }
   return { integrated: true, updated: true, reviewId: review.id, body };
@@ -345,7 +395,8 @@ export async function upsertProgressComment({ octokit, owner, repo, pullNumber, 
     await octokit.rest.issues.updateComment({ owner, repo, comment_id: previous.id, body: renderedBody });
     return previous.id;
   }
-  const { data } = await octokit.rest.issues.createComment({ owner, repo, issue_number: pullNumber, body: renderedBody });
+  const { data } = await octokit.rest.issues.createComment({ owner, repo, issue_number: pullNumber,
+    body: renderedBody, request: { retries: 0 } });
   return data?.id;
 }
 

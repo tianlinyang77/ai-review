@@ -5,18 +5,18 @@ import path from 'node:path';
 import http from "node:http";
 
 import { createNodeMiddleware } from "@octokit/webhooks";
-import { App } from "octokit";
+import { App, Octokit } from "octokit";
 import { createModelClient } from "./model-client.mjs";
 import { createCiReviewer, isIneligibleRun } from "./ci-review.mjs";
 import { reviewPrBatches } from "./pr-review.mjs";
 import { buildPrRepositoryContext } from './pr-context.mjs';
-import { deleteProgressComment, publishPrReview, updateReviewWithCiEvidence, upsertProgressComment } from './pr-publication.mjs';
-import { applyPendingCiBackfeeds, ciBackfeedIsCurrent } from './ci-backfeed.mjs';
+import { finalizePrReview, upsertProgressComment } from './pr-publication.mjs';
 import { isUpstreamSyncBranch, isUpstreamSyncPullRequest } from './review-policy.mjs';
 import { ReviewState, ReviewQueue, limitModelConcurrency, stateDirectory } from './review-state.mjs';
 import { createModelUsageMeter } from './model-usage.mjs';
 import { createDashboardSnapshot, dashboardAuthorized, dashboardHeaders, loadDashboardAssets } from './dashboard.mjs';
 import { createReviewDispatcher } from './review-dispatcher.mjs';
+import { reviewOctokitOptions } from './retry-policy.mjs';
 import { createActiveReviews } from './active-reviews.mjs';
 
 const requiredEnvironment = [
@@ -43,6 +43,7 @@ const allowedRepositories = new Set(
 );
 
 const githubApp = new App({
+  Octokit: Octokit.defaults(reviewOctokitOptions),
   appId,
   privateKey: fs.readFileSync(privateKeyPath, "utf8"),
   webhooks: {
@@ -186,37 +187,7 @@ async function runPullRequest(job, shouldYield) {
       lastPublished = Date.now();
     },
   });
-  if (result.cancelled || !await isCurrent()) return { status: 'stale' };
-  const summary = { batches: result.batches, completed: result.completed, pending: result.pending,
-    failures: result.failures, findings: result.findings, reviewedFiles: result.reviewedFiles, partial: result.partial };
-  if (result.providerFailure) return { providerFailure: result.providerFailure, summary };
-  if (result.yielded && result.pending) return { yielded: true, summary };
-
-  const publication = await publishPrReview({ octokit, owner, repo, pullNumber, pr: currentPr, files, result, botLogin, isCurrent });
-  if (publication.stale) return { status: 'stale' };
-  let preferredReview = Number.isSafeInteger(publication.reviewId) && typeof publication.reviewBody === 'string'
-    ? { id: publication.reviewId, body: publication.reviewBody } : null;
-  const backfeed = await applyPendingCiBackfeeds({ state: ciBackfeedState, successState: ciState, repository, pullNumber,
-    headSha: currentPr.head.sha,
-    apply: async record => {
-      const outcome = await updateReviewWithCiEvidence({ octokit, owner, repo, pullNumber, headSha: currentPr.head.sha,
-        botLogin, run: record.run, result: record.result, restricted: record.restricted,
-        reviewId: preferredReview?.id, reviewBody: preferredReview?.body,
-        isCurrent: async () => await isCurrent() &&
-          await ciBackfeedIsCurrent({ octokit, owner, repo, headSha: currentPr.head.sha, run: record.run }) });
-      if (outcome.integrated && typeof outcome.body === 'string') preferredReview = { id: outcome.reviewId, body: outcome.body };
-      return outcome;
-    } });
-  if (backfeed.applied || backfeed.deferred) {
-    console.log(`[Review] ci-backfeed repository=${repository} pr=${pullNumber} applied=${backfeed.applied} deferred=${backfeed.deferred}`);
-  }
-  await deleteProgressComment({ octokit, owner, repo, pullNumber, headSha: currentPr.head.sha, botLogin });
-
-  console.log(
-    `[Review] ${result.partial ? 'partial' : 'complete'} repository=${repository} pr=${pullNumber} batches=${result.batches} completed=${result.completed} pending=${result.pending} failedBatches=${result.failures}`,
-  );
-  return { status: result.retryableVerificationFailures ? 'retry' : result.pending || result.failures ? 'paused' : 'done',
-    retryableVerificationFailures: result.retryableVerificationFailures, summary };
+  return finalizePrReview({ job, result, octokit, owner, repo, currentPr, files, botLogin, isCurrent, ciBackfeedState, ciState });
 }
 
 async function reviewWorkflowRun(job) {
@@ -229,7 +200,7 @@ async function reviewWorkflowRun(job) {
     return { status: 'queued', runConclusion: run.conclusion };
   }
   if (isUpstreamSyncBranch(run.head_branch)) return { status: 'skipped', reason: 'upstream_sync_pr' };
-  return reviewCi({ octokit, payload: { workflow_run: run,
+  return reviewCi({ octokit, job, payload: { workflow_run: run,
     repository: { owner: { login: owner }, name: repo, full_name: job.repository } } });
 }
 

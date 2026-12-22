@@ -1,4 +1,4 @@
-import { extractEvidence, planJobEvidence, redact } from './ci-evidence.mjs';
+import { readJobEvidence, planJobEvidence, redact } from './ci-evidence.mjs';
 import { digest } from './review-state.mjs';
 import { CI_EVIDENCE_INSTRUCTIONS, decodeCiEvidence, upstreamStatusSignals, summarizeCiWorkflow, boundedCiBody } from './ci-summary.mjs';
 import { isProviderFailure, reviewErrorCode, reviewFailureLabel } from './review-errors.mjs';
@@ -81,9 +81,7 @@ export async function analyzeCiJobs({ modelClient, files, jobs, run, pr, reposit
     if (records[job.id]?.complete && records[job.id]?.evidenceVersion === 4) continue;
     if (used >= maxUnits || Date.now() - start >= maxDurationMs) break;
     if (!await isCurrent()) { stale = true; break; }
-    let log;
-    try { log = await readLog(job); if (typeof log === 'string') log = { ...extractEvidence(log), bytes: Buffer.byteLength(log), truncated: false }; }
-    catch { log = { chunks: ['日志下载失败或不可用；不得推断日志内容。'], available: false, bytes: 0, lines: 0, selectedLines: 0, matches: 0 }; }
+    const log = await readJobEvidence(() => readLog(job));
     const plan = planJobEvidence(files, log, job);
     const signature = digest(plan.units);
     const prior = records[job.id];
@@ -111,6 +109,7 @@ export async function analyzeCiJobs({ modelClient, files, jobs, run, pr, reposit
       if (previous?.children && children) return split();
       const request = {
         evidenceLog: redact(unit.log), isCurrent, log: diagnosticLog,
+        timeoutMs: record.failures[path] === 'timeout' ? MINIMUM_CI_BATCH_TIMEOUT_MS : undefined,
         context: {run:run.id,job:job.id,unit:path}, input: inputFor(unit, `${path}/${plan.units.length}`),
       };
       let value;
@@ -128,7 +127,7 @@ export async function analyzeCiJobs({ modelClient, files, jobs, run, pr, reposit
           }
           record.failures[path] = code;
           await checkpoint(previous || null);
-          if (error?.code === 'snapshot_unavailable' || isProviderFailure(error)) throw error;
+          if (error?.name === 'HttpError' || error?.code === 'snapshot_unavailable' || isProviderFailure(error)) throw error;
           return previous || null;
         }
       }
@@ -175,7 +174,7 @@ export async function analyzeCiJobs({ modelClient, files, jobs, run, pr, reposit
     }
   }
   const failureSummary = [...unfinishedFailures].map(([code, count]) => `${reviewFailureLabel(code)}${count > 1 ? `（${count} 处）` : ''}`).join('；');
-  return { body, complete, pending, stale, displayClipped, unitsUsed: used,
+  return { body, complete, pending, stale, displayClipped, unitsUsed: used, timeoutFailures: unfinishedFailures.get('timeout') ?? 0,
     ciEvidence,
     publicJobs: jobs.map(job => ({ id: job.id, complete: Boolean(records[job.id]?.complete),
       categories: [...new Set((records[job.id]?.results || []).flatMap((r, i) => ciResultLeaves(r, `${i + 1}`)).map(leaf => leaf.result?.category).filter(Boolean))] })),

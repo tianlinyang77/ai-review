@@ -1,9 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import { RequestError } from 'octokit';
+import { reviewPrBatches } from '../src/pr-review.mjs';
+import { ReviewState } from '../src/review-state.mjs';
 
 import {
   buildPrReviewPublication,
   deleteProgressComment,
+  finalizePrReview,
   progressMarker,
   publishPrReview,
   renderCiBackfeed,
@@ -127,6 +134,67 @@ function octokitFixture({ reviews = [], comments = [], current = true } = {}) {
   };
   return { octokit, calls, isCurrent: async () => current };
 }
+
+test('timed-out PR waits before publishing and resumes only the missing batch', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pr-resume-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const fixture = octokitFixture();
+  const job = { repository: 'o/r', pullNumber: 7, headSha: pr.head.sha };
+  const input = ['a.py', 'b.py'].map(filename => ({ filename, status: 'added', patch: '+value = 1\n'.repeat(600) }));
+  const attempts = [];
+  let available = false;
+  const client = { async generateReview({ input, timeoutMs }) {
+    const name = input.match(/FILE: (\w+.py)/)[1];
+    attempts.push([name, timeoutMs]);
+    if (name === 'b.py' && !available) throw new DOMException('deadline', 'TimeoutError');
+    return '{"findings":[]}';
+  } };
+  const run = async job => {
+    const report = await reviewPrBatches({ ...job, files: input, client, initialTimeoutMs: 240000, state: new ReviewState(dir), log() {} });
+    return finalizePrReview({ ...fixture, job, owner: 'o', repo: 'r', currentPr: pr, files: input, result: report });
+  };
+  const waiting = await run(job);
+  assert.equal(waiting.reason, 'model_timeout_scheduled');
+  assert.equal(waiting.notBefore, 1_300_000);
+  assert.equal(waiting.summary.completed, 1);
+  assert.equal(fixture.calls.createReview.length, 0);
+  t.mock.timers.tick(300000);
+  available = true;
+  const finished = await run({ ...job, timeoutRetries: waiting.timeoutRetries });
+  assert.equal(finished.status, 'done');
+  assert.equal(finished.summary.completed, 2);
+  assert.deepEqual(attempts, [['a.py', 240000], ['b.py', 240000], ['b.py', 300000], ['b.py', 300000]]);
+  assert.equal(fixture.calls.createReview.length, 1);
+});
+
+test('after publication, a 503 listing progress comments cannot restart the PR', async () => {
+  const fixture = octokitFixture();
+  const options = { ...fixture, owner: 'o', repo: 'r', files, currentPr: pr,
+    job: { repository: 'o/r', pullNumber: 7, timeoutRetries: 1 },
+    result: result({ failures: 1, timeoutFailures: 1, partial: true }) };
+  fixture.octokit.paginate = async method => {
+    if (method === fixture.octokit.rest.pulls.listReviews) return [];
+    throw new RequestError('private', 503, { request: { headers: {}, method: 'GET', url: '/private' } });
+  };
+  const outcome = await finalizePrReview(options);
+  assert.equal(fixture.calls.createReview.length, 1);
+  assert.equal(outcome.reason, 'review_followup_failed');
+  assert.equal(outcome.status, 'paused');
+  assert.equal(outcome.githubFailure.status, 503);
+  assert.equal(outcome.notBefore, undefined);
+});
+
+test('a final PR timeout yields one honest partial review, never another automatic retry', async () => {
+  const fixture = octokitFixture();
+  const outcome = await finalizePrReview({ ...fixture, owner: 'o', repo: 'r', files, currentPr: pr,
+    job: { repository: 'o/r', pullNumber: 7, timeoutRetries: 1 },
+    result: result({ failures: 1, timeoutFailures: 1, partial: true }) });
+  assert.equal(outcome.status, 'paused');
+  assert.equal(outcome.reason, 'model_timeout_exhausted');
+  assert.equal(fixture.calls.createReview.length, 1);
+  assert.match(fixture.calls.createReview[0].body, /审查未完成/);
+});
 
 test('publisher always creates COMMENT review with commit and inline coordinates', async () => {
   const fixture = octokitFixture();

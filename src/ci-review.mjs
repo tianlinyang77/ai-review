@@ -1,5 +1,6 @@
-import { jobLog, redact, extractEvidence } from './ci-evidence.mjs';
+import { jobLog, readJobEvidence } from './ci-evidence.mjs';
 import { analyzeCiJobs } from './ci-analysis.mjs';
+import { modelTimeoutDecision } from './retry-policy.mjs';
 import { isRestrictedCi, safeGateStatus } from './ci-publication.mjs';
 import { isUpstreamSyncBranch, isUpstreamSyncPullRequest } from './review-policy.mjs';
 import { safeCiBackfeedResult, updateReviewWithCiEvidence } from './pr-publication.mjs';
@@ -42,7 +43,7 @@ export async function resolveRunPullRequests(octokit, repository, run) {
 }
 export function createCiReviewer({ modelClient, botLogin, readJobLog = jobLog, state, backfeedState }) {
   const active = new Set();
-  return async function review({ octokit, payload }) {
+  return async function review({ octokit, payload, job = {} }) {
     const run = payload.workflow_run;
     const recovery = run?.conclusion === 'success';
     if (isIneligibleRun(run)) return { status: 'skipped', reason: 'run_not_eligible' };
@@ -69,7 +70,7 @@ export function createCiReviewer({ modelClient, botLogin, readJobLog = jobLog, s
       }
       console.log(`[CI Review] resolve run=${run.id} method=${association.method} prs=${association.linked.map(p => p.number).join(',')}`);
       let integrated = 0, deferred = 0, duplicates = 0, unfinished = 0, skippedSync = 0;
-      let firstAttemptSucceeded = false;
+      let firstAttemptSucceeded = false, timeout;
       for (const linked of association.linked) {
         const { data: pr } = await octokit.rest.pulls.get({ owner, repo, pull_number: linked.number });
         if (pr.state !== 'open' || pr.draft || pr.base.repo.full_name !== payload.repository.full_name) continue;
@@ -113,11 +114,8 @@ export function createCiReviewer({ modelClient, botLogin, readJobLog = jobLog, s
         else if (restrictedPublication) {
           const statuses = [];
           for (const job of failed) {
-            try {
-              const raw = await readJobLog(octokit, owner, repo, job.id);
-              const log = typeof raw === 'string' ? extractEvidence(raw) : raw;
-              statuses.push(log?.available && !log.truncated && !log.readError ? safeGateStatus(log.gateStatus) : 'unknown');
-            } catch { statuses.push('unknown'); }
+            const log = await readJobEvidence(() => readJobLog(octokit, owner, repo, job.id));
+            statuses.push(log?.available && !log.truncated && !log.readError ? safeGateStatus(log.gateStatus) : 'unknown');
           }
           result = { pending: 0, ciEvidence: [],
             gateStatus: ['invalid', 'blocked', 'partial'].find(status => statuses.includes(status)) || 'unknown' };
@@ -130,6 +128,10 @@ export function createCiReviewer({ modelClient, botLogin, readJobLog = jobLog, s
         const { data: current } = await octokit.rest.pulls.get({ owner, repo, pull_number: pr.number });
         if (result.stale || current.head.sha !== pr.head.sha || current.base.sha !== pr.base.sha || current.state !== 'open' || current.draft) continue;
         if (!await ciBackfeedIsCurrent({ octokit, owner, repo, headSha: pr.head.sha, run })) continue;
+        if (result.timeoutFailures) {
+          timeout = modelTimeoutDecision(job);
+          if (timeout.status === 'queued') return { ...timeout, summary: { integrated, deferred, duplicates, unfinished: unfinished + result.pending, skippedSync } };
+        }
         await savePendingCiBackfeed(backfeedState, { ...recordIdentity,
           run: { id: run.id, run_attempt: run.run_attempt || 1, name: run.name || 'CI 工作流', conclusion: run.conclusion,
             workflow_id: run.workflow_id, run_number: run.run_number, supersededRunIds },
@@ -144,7 +146,7 @@ export function createCiReviewer({ modelClient, botLogin, readJobLog = jobLog, s
       if (!handled && firstAttemptSucceeded) return { status: 'skipped', reason: 'first_attempt_succeeded' };
       return { status: unfinished ? 'paused' : handled ? 'done' : 'skipped',
         summary: { integrated, deferred, duplicates, unfinished, skippedSync },
-        reason: handled ? undefined : skippedSync ? 'upstream_sync_pr' : 'stale_or_ineligible_pr' };
+        reason: timeout?.reason ?? (handled ? undefined : skippedSync ? 'upstream_sync_pr' : 'stale_or_ineligible_pr') };
     } finally { active.delete(key); }
   };
 }

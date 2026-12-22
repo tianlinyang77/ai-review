@@ -7,22 +7,33 @@ import { pathToFileURL } from 'node:url';
 
 const baseline = process.argv[2];
 const slow = process.argv.includes('--slow');
-assert.ok(baseline && path.isAbsolute(baseline), 'Run in candidate root: node scripts/compare-queue.mjs <absolute f50ee14 root>');
+const phase2 = process.argv.includes('--phase2');
+const contention = process.argv.includes('--contention');
+const baseVersion = phase2 ? '6851239' : 'f50ee14';
+assert.ok(baseline && path.isAbsolute(baseline), `Run in candidate root: node scripts/compare-queue.mjs <absolute ${baseVersion} root> [--phase2] [--slow] [--contention]`);
 const baseSource = path.join(baseline, 'src');
 const hash = createHash('sha256');
 for (const file of (await fs.readdir(baseSource)).filter(f => f.endsWith('.mjs')).sort()) {
   hash.update('src/' + file + '\0').update(await fs.readFile(path.join(baseSource, file)));
 }
-assert.equal(hash.digest('hex'), '818dceebba8b0a88a1e629446f94bc02239b0040f4baa23387c2c2fa327928bf', 'baseline src differs from f50ee14');
+assert.equal(hash.digest('hex'), phase2
+  ? '6387713396e58e367541220fe83fa6368a3a33b96103daeaf886839919f0566a'
+  : '818dceebba8b0a88a1e629446f94bc02239b0040f4baa23387c2c2fa327928bf', 'baseline src differs from ' + baseVersion);
 
 const jobs = [];
 function add(group, count, at, batches) {
   for (let i = 0; i < count; i++) jobs.push({ group, at: at + i, batches, number: jobs.length + 1 });
 }
-add('long', 5, 0, 24);
-for (const wave of [5000, 125000]) {
-  add('ci', 3, wave, 1);
-  add('short', 6, wave + 10, 1);
+if (contention) {
+  // Five two-batch-at-a-time PRs put immediate pressure on the eight-slot baseline.
+  add('long', 5, 0, 8);
+  for (let i = 0; i < 12; i++) add(i % 4 === 3 ? 'ci' : 'short', 1, 5000 + i * 30000, 1);
+} else {
+  add('long', 5, 0, 24);
+  for (const wave of [5000, 125000]) {
+    add('ci', 3, wave, 1);
+    add('short', 6, wave + 10, 1);
+  }
 }
 const repository = 'offline/synthetic';
 const evidence = 'L1: AssertionError: expected 1, got 0';
@@ -45,8 +56,8 @@ async function replay(root, workers, limit, dir, initialTimeoutMs) {
   const queue = new ReviewQueue(dir), state = new ReviewState(dir);
   const events = [];
   const delay = ms => new Promise(resolve => events.push({ at: now + ms, run: resolve }));
-  const records = jobs.map(job => ({ ...job, claims: 0 }));
-  const calls = [], successes = [];
+  const records = jobs.map(job => ({ ...job, claims: 0, calls: 0 }));
+  const successes = [];
   let now = 0, peakWorkers = 0, active = 0, peakModel = 0, peakWaiting = 0;
   Date.now = () => 1_000_000 + now;
   const meter = createModelUsageMeter(limitModelConcurrency({
@@ -55,7 +66,7 @@ async function replay(root, workers, limit, dir, initialTimeoutMs) {
       const match = stage === 'ci' ? input.match(/^Workflow: ci(\d+)/) : input.match(/FILE: pr(\d+)_(\d+)\.py/);
       const number = Number(match[1]), batch = Number(match[2] ?? 1);
       records[number - 1].firstRequest ??= now;
-      calls.push(number + '/' + batch);
+      records[number - 1].calls++;
       peakModel = Math.max(peakModel, ++active);
       const skew = number * 25 + batch;
       const curve = [45, 55, 60, 65, 70, 75, 80, 90, 90, 100, 110, 115, 135, 160, 200, 230];
@@ -74,6 +85,7 @@ async function replay(root, workers, limit, dir, initialTimeoutMs) {
     record.firstClaim ??= now;
     record.claims++;
     await delay(slow ? 12000 : 2000);
+    record.firstReady ??= now;
     return record;
   }
 
@@ -125,6 +137,11 @@ async function replay(root, workers, limit, dir, initialTimeoutMs) {
     const row = stored.get(record.id);
     assert.equal(row.status, 'done');
     assert.equal(row.summary.completed, record.batches);
+    if (phase2) {
+      assert.equal(row.firstStartedAt - row.createdAt, record.firstClaim - record.at);
+      assert.equal(row.modelTiming.modelRequests, record.calls);
+      if (record.calls === 1) assert.equal(row.modelTiming.modelWaitMs, record.firstRequest - record.firstReady);
+    }
     record.finish = row.updatedAt - row.createdAt;
     metered += row.usage.requests;
   }
@@ -137,18 +154,25 @@ async function replay(root, workers, limit, dir, initialTimeoutMs) {
     const subset = records.filter(r => r.group === group);
     groups[group] = { firstClaim: stats(subset.map(r => r.firstClaim - r.at)),
       firstRequest: stats(subset.map(r => r.firstRequest - r.at)), finish: stats(subset.map(r => r.finish)) };
+    if (phase2) {
+      groups[group].count = subset.length;
+      groups[group].firstSlotWait = stats(subset.map(r => r.firstRequest - r.firstReady));
+    }
   }
-  return { version: root === baseline ? 'f50ee14' : 'candidate', workers, limit, ...groups,
+  const calls = records.reduce((total, r) => total + r.calls, 0);
+  return { version: root === baseline ? baseVersion : 'candidate', workers, limit, ...groups,
     longPrYields: records.filter(r => r.group === 'long').map(r => r.claims - 1),
-    initialTimeoutMs, calls: calls.length, timeouts: calls.length - successes.length,
+    initialTimeoutMs, calls, timeouts: calls - successes.length,
     repeatedSuccesses: successes.length - new Set(successes).size, peakWorkers, peakModel, peakWaiting };
 }
 
 const realNow = Date.now;
 const results = [];
-const configs = slow ? [[5,8,120000],[5,8,180000],[5,8,210000],[5,8,240000],[6,8,210000],[6,8,240000],[8,8,210000],[8,8,240000]]
+const configs = phase2 ? [[6,8,240000],[6,10,240000],[6,12,240000],[8,8,240000]]
+  : slow ? [[5,8,120000],[5,8,180000],[5,8,210000],[5,8,240000],[6,8,210000],[6,8,240000],[8,8,210000],[8,8,240000]]
   : [[5,8],[6,8],[8,8],[8,10],[8,12]];
-for (const [root, workers, limit, timeout] of [[baseline, 5, 8, 120000], ...configs.map(pair => [process.cwd(), ...pair])]) {
+const production = phase2 ? [baseline, 6, 8, 240000] : [baseline, 5, 8, 120000];
+for (const [root, workers, limit, timeout] of [production, ...configs.map(pair => [process.cwd(), ...pair])]) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'review-queue-replay-'));
   try {
     results.push(await replay(root, workers, limit, directory, timeout));
@@ -159,7 +183,9 @@ for (const [root, workers, limit, timeout] of [[baseline, 5, 8, 120000], ...conf
 }
 console.log(JSON.stringify({
   simulation: 'Offline only. Seconds from enqueue. No network, verification or upstream capacity model.',
-  load: '5 PRs x 24 batches, then 3 failed CI runs and 6 one-batch PRs at both 5s and 125s.',
+  load: contention ? '5 PRs x 8 batches, then 12 jobs every 30s starting at 5s (3 short PRs then 1 failed CI run, repeated 3 times).'
+    : '5 PRs x 24 batches, then 3 failed CI runs and 6 one-batch PRs at both 5s and 125s.',
+  ...(phase2 && { firstSlotWait: 'Seconds from setup completion until first model request starts. No simulated I/O delay.' }),
   timing: slow ? '1s tick, 12s setup, fixed synthetic 45-230s PR and 55s CI durations with deadline and retry.'
     : '1s dispatcher tick, 2s setup per claim, synthetic calls take 20s + (25 * job number + batch number) ms.',
   results,
