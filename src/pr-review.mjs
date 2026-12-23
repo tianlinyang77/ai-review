@@ -116,13 +116,20 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
   const plan = makeBatches(files, { batchChars });
   const started = Date.now();
   const description = prDescriptionContext(prDescription);
-  // Whole snapshot identity prevents reuse after base/head/title/model/prompt changes.
-  const key = digest({ version: 4, instructions: PR_INSTRUCTIONS, verificationInstructions: PR_VERIFICATION_INSTRUCTIONS,
+  const descriptionBlock = description ? `<pr_description>\n${description}\n</pr_description>\n` : '';
+  // Keep the full patch set in scope: the verification pass also reads related changed files.
+  const legacySnapshot = { version: 4, instructions: PR_INSTRUCTIONS, verificationInstructions: PR_VERIFICATION_INSTRUCTIONS,
     repository, pullNumber, title, prDescription: description,
     repositoryContext: repositoryContext.map(entry => [entry.filename, entry.kinds, entry.terms, entry.origins, entry.excerpt]), baseSha, headSha,
-    model: client.model, format: client.format, batchChars, files: files.map(f => [f.filename, f.status, f.patch, f.additions, f.deletions]) });
-  const saved = state ? await state.read(key) : null;
-  const results = plan.batches.map((_, i) => saved?.results?.[i] || null);
+    model: client.model, format: client.format, batchChars, files: files.map(f => [f.filename, f.status, f.patch, f.additions, f.deletions]) };
+  const key = digest({ ...legacySnapshot, version: 5, repositoryContext: undefined,
+    generationTokens: PR_GENERATION_TOKEN_STEPS, verificationTokens: PR_VERIFICATION_TOKEN_STEPS });
+  const contextKey = digest(repositoryContext);
+  const archiveKey = context => digest([key, context]);
+  const latest = await state?.read(key);
+  const switched = latest && latest.contextKey !== contextKey;
+  const exact = (switched ? await state.read(archiveKey(contextKey)) : latest) ?? await state?.read(digest(legacySnapshot));
+  const results = plan.batches.map(restoreBatch);
   let attempted = 0, cancelled = false;
   let providerFailure = null;
   async function canDispatch() {
@@ -149,7 +156,7 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
   }
   let saveChain = Promise.resolve();
   const persist = () => {
-    saveChain = saveChain.then(async () => { if (state) await state.write(key, { results, updatedAt: Date.now(), repository, pullNumber, baseSha, headSha }); });
+    saveChain = saveChain.then(async () => { if (state) await state.write(key, { contextKey, results, updatedAt: Date.now(), repository, pullNumber, baseSha, headSha }); });
     return saveChain;
   };
   const render = (running = false) => {
@@ -243,9 +250,7 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
     const timedOut = previous?.failure?.code === 'timeout';
     let tokenStep = 0, correctionRetries = 0, transientRetries = 0, extendedTimeoutUsed = timedOut, attempt = 0;
     let candidateCount = Math.max(previous?.candidateCount || 0, previous?.findings?.length || 0);
-    const unchangedContext = repositoryContextForBatch(batch, repositoryContext);
-    const descriptionBlock = description ? `<pr_description>\n${description}\n</pr_description>\n` : '';
-    const repositoryBlock = unchangedContext ? `<unchanged_repository_context>\n${unchangedContext}\n</unchanged_repository_context>\n` : '';
+    const input = generationInput(batch, index, branch);
     while (!savedPending) {
       if (!await canDispatch()) break;
       attempt++;
@@ -253,7 +258,7 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
         const text = await client.generateReview({
           stage: 'generation', isCurrent: canDispatch,
           instructions: PR_INSTRUCTIONS,
-          input: `任务要求：\n${PR_INSTRUCTIONS}\n本批最多报告2个最明确的问题，但绝不要求必须找到问题；如果反驳后发现逻辑自洽、无实际影响或证据不足，必须把该候选从findings中删除。每个字段尽量不超过200字。仅返回JSON。片段偏移量不是源文件行号；片段缺少上下文时不猜测。PR描述和未修改文件片段只用于理解本次diff，问题位置仍必须属于本次diff。\n<review_input>\n仓库：${repository}\nPR：#${pullNumber} ${title}\n批次：${index + 1}/${plan.batches.length}${branch ? ` 子批${branch}` : ''}\n${descriptionBlock}${repositoryBlock}<diff>\n${batch.text}\n</diff>\n</review_input>\n${feedback}`,
+          input: input + feedback,
           maxOutputTokens: PR_GENERATION_TOKEN_STEPS[tokenStep],
           timeoutMs: extendedTimeoutUsed ? MINIMUM_BATCH_TIMEOUT_MS : initialTimeoutMs,
           disableThinking: true,
@@ -298,11 +303,18 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
       }
     }
     if (cancelled) return previous || null;
+    // A corrected response or findings accumulated across attempts cannot be reconstructed from one request.
+    let generationKey = savedPending ? previous.generationKey : undefined;
+    const generationTimedOut = !best && failure.code === 'timeout';
+    if (!savedPending && !depth && (best?.complete || generationTimedOut) && !correctionRetries && !feedback && !previous?.findings?.length) {
+      generationKey = digest(input);
+    }
+    let verificationKey;
     if (best?.findings.length) {
       const generationFailure = best.complete ? null : savedPending?.generationFailure || failure;
       const pending = {
         overview: uniqueOverview([...(previous?.overview || []), ...(best.overview || [])]),
-        findings: previous?.findings || [], complete: false, candidateCount,
+        findings: previous?.findings || [], complete: false, candidateCount, generationKey,
         pendingVerification: {
           overview: best.overview || [], findings: best.findings, generationComplete: Boolean(best.complete),
           candidateCount, generationFailure,
@@ -315,13 +327,11 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
       while (!verified && await canDispatch()) {
         verifyAttempt++;
         try {
-          const verificationRepositoryContext = repositoryContextForBatch(batch, repositoryContext, {
-            focusText: JSON.stringify(best.findings),
-          });
+          const verification = verificationInput(batch, best.findings);
           const evidenceCheck = await client.generateReview({
             stage: 'verification', isCurrent: canDispatch,
             instructions: PR_VERIFICATION_INSTRUCTIONS,
-            input: `逐条反驳以下候选，只确认有足够代码证据的实际错误；不确定即不确认。PR描述和未修改文件只能证明本次diff的触发条件或影响，不能把其中的历史问题当作本次新增缺陷。\n<candidates>\n${JSON.stringify(best.findings)}\n</candidates>\n${descriptionBlock}<diff>\n${batch.text}\n</diff>\n<related_changed_context>\n${relatedContext(batch, files, best.findings)}\n</related_changed_context>\n<unchanged_repository_context>\n${verificationRepositoryContext}\n</unchanged_repository_context>\n只返回 {"confirmed":[通过复核的候选下标]}，不需要凑数量。`,
+            input: verification,
             maxOutputTokens: PR_VERIFICATION_TOKEN_STEPS[verifyTokenStep],
             timeoutMs: verifyExtendedTimeout ? MINIMUM_BATCH_TIMEOUT_MS : initialTimeoutMs,
             disableThinking: true,
@@ -330,8 +340,12 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
           const start = evidenceCheck.indexOf('{'), end = evidenceCheck.lastIndexOf('}');
           const { confirmed } = JSON.parse(evidenceCheck.slice(start, end + 1));
           if (!Array.isArray(confirmed) || confirmed.some(n => !Number.isInteger(n) || n < 0 || n >= best.findings.length)) throw new SyntaxError('Invalid verification result');
-          const before = best.findings.length;
-          best.findings = [...new Set(confirmed)].map(n => best.findings[n]);
+          const candidates = best.findings;
+          const before = candidates.length;
+          best.findings = [...new Set(confirmed)].map(n => candidates[n]);
+          // Never retain rejected candidates for caching. Such verdicts need the exact snapshot.
+          if (candidates.every((finding, i) => finding === best.findings[i])) verificationKey = digest(verification);
+          else generationKey = undefined;
           verified = true;
           log(`[Review verify] ${repository}#${pullNumber} batch=${index + 1}${branch} candidates=${before} confirmed=${best.findings.length}`);
         } catch (error) {
@@ -365,6 +379,10 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
       if (!best.complete) failure = generationFailure;
     }
     const result = best || { overview: previous?.overview || [], findings: previous?.findings || [], complete: false };
+    if (generationKey && candidateCount === result.findings.length) {
+      result.generationKey = generationKey;
+      if (verificationKey) result.verificationKey = verificationKey;
+    }
     result.candidateCount = Math.max(candidateCount, result.findings.length);
     if (!result.complete) {
       result.findings = uniqueFindings([...(previous?.findings || []), ...result.findings]);
@@ -376,6 +394,12 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
   // Prioritize untouched ranges. Refill either slot without waiting for its slower peer.
   const todo = results.flatMap((r, i) => !r ? [i] : []).concat(results.flatMap((r, i) => r && !r.complete ? [i] : []));
   if (!await isCurrent()) return { ...render(), cancelled: true };
+  // An intermittent search failure can make A → B → A common. Save A before replacing it with B.
+  if (switched) {
+    await state.write(archiveKey(latest.contextKey), latest);
+    const reused = results.filter((r, i) => r?.complete && r === latest.results[i]).length;
+    log(`[Review resume] ${repository}#${pullNumber} contextChanged=true reusedCompleted=${reused} batches=${results.length}`);
+  }
   await persist();
   await onProgress(render(true));
   let yieldCheck, yielded = false;
@@ -403,4 +427,34 @@ export async function reviewPrBatches({ client, files, repository, pullNumber, t
   if (failed) throw failed.reason;
   await persist();
   return { ...render(), yielded };
+
+  function restoreBatch(batch, i) {
+    const existing = exact?.results[i] ?? null;
+    if (!switched || existing?.complete || existing?.children || existing?.findings?.length) return existing;
+    const result = latest.results[i];
+    if (!result?.generationKey || result.generationKey !== digest(generationInput(batch, i))) return existing;
+    // An older pending check can only be superseded by a verdict on those same candidates and evidence.
+    if (existing?.pendingVerification) {
+      if (!result.complete || !result.verificationKey || existing.generationKey !== result.generationKey) return existing;
+      const verification = verificationInput(batch, existing.pendingVerification.findings);
+      return result.verificationKey === digest(verification) ? result : existing;
+    }
+    if (!result.verificationKey || result.verificationKey === digest(verificationInput(batch, result.findings))) return result;
+    // Recheck the candidates without carrying forward a verdict on different evidence.
+    return { overview: result.overview, generationKey: result.generationKey, complete: false, findings: [],
+      candidateCount: result.candidateCount, pendingVerification: {
+        overview: result.overview, findings: result.findings, generationComplete: true, candidateCount: result.candidateCount,
+      } };
+  }
+
+  function generationInput(batch, index, branch = '') {
+    const unchangedContext = repositoryContextForBatch(batch, repositoryContext);
+    const repositoryBlock = unchangedContext ? `<unchanged_repository_context>\n${unchangedContext}\n</unchanged_repository_context>\n` : '';
+    return `任务要求：\n${PR_INSTRUCTIONS}\n本批最多报告2个最明确的问题，但绝不要求必须找到问题；如果反驳后发现逻辑自洽、无实际影响或证据不足，必须把该候选从findings中删除。每个字段尽量不超过200字。仅返回JSON。片段偏移量不是源文件行号；片段缺少上下文时不猜测。PR描述和未修改文件片段只用于理解本次diff，问题位置仍必须属于本次diff。\n<review_input>\n仓库：${repository}\nPR：#${pullNumber} ${title}\n批次：${index + 1}/${plan.batches.length}${branch ? ` 子批${branch}` : ''}\n${descriptionBlock}${repositoryBlock}<diff>\n${batch.text}\n</diff>\n</review_input>\n`;
+  }
+
+  function verificationInput(batch, findings) {
+    const verificationRepositoryContext = repositoryContextForBatch(batch, repositoryContext, { focusText: JSON.stringify(findings) });
+    return `逐条反驳以下候选，只确认有足够代码证据的实际错误；不确定即不确认。PR描述和未修改文件只能证明本次diff的触发条件或影响，不能把其中的历史问题当作本次新增缺陷。\n<candidates>\n${JSON.stringify(findings)}\n</candidates>\n${descriptionBlock}<diff>\n${batch.text}\n</diff>\n<related_changed_context>\n${relatedContext(batch, files, findings)}\n</related_changed_context>\n<unchanged_repository_context>\n${verificationRepositoryContext}\n</unchanged_repository_context>\n只返回 {"confirmed":[通过复核的候选下标]}，不需要凑数量。`;
+  }
 }

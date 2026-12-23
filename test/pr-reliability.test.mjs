@@ -143,6 +143,190 @@ for (const [problem, fail, expectedAttempts] of [
 
 const threeBatches = { ...options, batchChars: 5200, files: ['a.py', 'b.py', 'c.py'].map(filename => ({ ...file, filename })) };
 
+const context = (name, origin, score = 1) => ({
+  filename: name + '.py', kinds: ['import'], origins: [origin], score, terms: [name], excerpt: 'def ' + name + '(): pass',
+});
+
+test('five to three to five excerpts resumes unchanged requests and refreshes only the changed fourth batch', async t => {
+  const state = await makeState(t);
+  const files = Array.from({ length: 6 }, (_, i) => ({ ...file, filename: 'task_' + i + '.py' }));
+  const entries = files.slice(0, 5).map((f, i) => context('fn_' + i, f.filename));
+  const calls = [];
+  const client = { model: 'local', format: 'openai-chat', async generateReview({ input }) {
+    calls.push(input);
+    return clean;
+  } };
+  const resumes = [];
+  const run = n => reviewPrBatches({ ...threeBatches, files, client, state, repositoryContext: entries.slice(0, n), maxBatches: 2,
+    log(line) { if (line.startsWith('[Review resume]')) resumes.push(line); } });
+  for (const [n, completed] of [[5, 2], [3, 4], [5, 5], [5, 6]]) {
+    assert.equal((await run(n)).completed, completed);
+  }
+  assert.deepEqual(calls.map(input => input.match(/FILE: task_(\d).py/)[1]), ['0', '1', '2', '3', '3', '4', '5']);
+  assert.equal(new Set(calls).size, 7);
+  assert.equal(resumes.length, 2);
+  assert.match(resumes[0], /reusedCompleted=2 batches=6$/);
+  assert.match(resumes[1], /reusedCompleted=1 batches=6$/);
+});
+
+test('returning to an earlier context restores its own completed batches and merges later compatible progress', async t => {
+  const state = await makeState(t);
+  const calls = [];
+  const client = { async generateReview({ input }) {
+    calls.push(input);
+    return clean;
+  } };
+  const original = [context('x1', 'a.py')];
+  const run = entries => reviewPrBatches({ ...threeBatches, state, client, maxBatches: 2, repositoryContext: entries });
+  assert.equal((await run(original)).completed, 2);
+  assert.equal((await run([])).completed, 3);
+  assert.equal((await run(original)).completed, 3);
+  assert.equal((await run([])).completed, 3);
+  assert.equal(calls.length, 4);
+  assert.equal(new Set(calls).size, 4);
+});
+
+test('an earlier timeout does not hide a completed identical request after context recovery', async t => {
+  const state = await makeState(t);
+  const inputs = [];
+  const client = { async generateReview({ input }) {
+    inputs.push(input);
+    if (inputs.length <= 2) throw timeout();
+    return clean;
+  } };
+  const run = repositoryContext => reviewPrBatches({ ...options, client, state, repositoryContext });
+  const contextA = [context('helper', 'other.py')];
+  assert.equal((await run(contextA)).timeoutFailures, 1);
+  assert.equal((await run([])).completed, 1);
+  assert.equal((await run(contextA)).completed, 1);
+  assert.equal(new Set(inputs).size, 1);
+  assert.equal(inputs.length, 3);
+});
+
+test('an unrelated lookup change keeps the timeout checkpoint for the same request only', async t => {
+  const state = await makeState(t);
+  const budgets = [];
+  const client = { async generateReview({ timeoutMs }) {
+    budgets.push(timeoutMs);
+    throw timeout();
+  } };
+  for (const origin of ['other.py', 'unrelated.py', 'a.py']) {
+    const result = await reviewPrBatches({ ...options, state, client, initialTimeoutMs: 240000,
+      repositoryContext: [context('helper', origin)] });
+    assert.equal(result.timeoutFailures, 1);
+    assert.equal(result.completed, 0);
+  }
+  assert.deepEqual(budgets, [240000, 300000, 300000, 240000, 300000]);
+});
+
+test('an archived pending verdict cannot undo an identical successful verification', async t => {
+  const state = await makeState(t);
+  const stages = [];
+  const client = { async generateReview({ stage }) {
+    stages.push(stage);
+    if (stage === 'generation') return candidate;
+    if (stages.length === 3) return confirmed;
+    throw httpError(503);
+  } };
+  const run = repositoryContext => reviewPrBatches({ ...options, client, state, repositoryContext });
+  const original = [context('helper', 'other.py')];
+  assert.equal((await run(original)).providerFailure, 'unavailable');
+  assert.deepEqual((await run([])).reviewFindings, [finding]);
+  const recovered = await run(original);
+  assert.equal(recovered.completed, 1);
+  assert.deepEqual(recovered.reviewFindings, [finding]);
+  assert.deepEqual(stages, ['generation', 'verification', 'verification']);
+});
+
+test('a pending verdict still requires verification when only its supporting evidence changes', async t => {
+  const state = await makeState(t);
+  const calls = [];
+  const client = { async generateReview({ stage, input }) {
+    calls.push(input);
+    if (stage === 'generation') return candidate;
+    if (calls.length === 2) throw httpError(503);
+    return input.includes('contradicts the finding') ? '{"confirmed":[]}' : confirmed;
+  } };
+  const run = repositoryContext => reviewPrBatches({ ...options, client, state, repositoryContext });
+  const original = [{ ...context('guard', 'other.py'), excerpt: 'contradicts the finding' }];
+  assert.equal((await run(original)).providerFailure, 'unavailable');
+  assert.equal((await run([])).findings, 1);
+  const checked = await run(original);
+  assert.equal(checked.completed, 1);
+  assert.equal(checked.findings, 0);
+  assert.equal(calls.length, 4);
+  assert.equal(calls[1], calls[3]);
+  assert.notEqual(calls[1], calls[2]);
+});
+
+test('changed score invalidates only batches whose rendered inputs reorder', async t => {
+  const state = await makeState(t);
+  const calls = [];
+  const client = { async generateReview({ input }) { calls.push(input); return clean; } };
+  const run = score => reviewPrBatches({ ...threeBatches, client, state,
+    repositoryContext: [context('x1', 'a.py', score), context('x2', 'a.py', 2)] });
+  await run(1);
+  await run(3);
+  await run(4);
+  assert.equal(calls.length, 4);
+  assert.ok(calls[0].indexOf('x1.py') > calls[0].indexOf('x2.py'));
+  assert.ok(calls[3].indexOf('x1.py') < calls[3].indexOf('x2.py'));
+});
+
+test('a verification-only dependency must invalidate a confirmed finding even with identical generation input', async t => {
+  const state = await makeState(t);
+  const calls = [];
+  const client = { async generateReview({ stage, input }) {
+    calls.push(input);
+    return stage === 'generation' ? candidate : input.includes('new evidence') ? '{"confirmed":[]}' : confirmed;
+  } };
+  const run = entries => reviewPrBatches({ ...options, client, state, repositoryContext: entries });
+  const focus = context('guard', 'elsewhere.py');
+  assert.equal((await run([focus])).findings, 1);
+  assert.equal((await run([focus, context('irrelevant', 'x.py')])).findings, 1);
+  assert.equal(calls.length, 2);
+  const changed = { ...focus, excerpt: 'new evidence' };
+  assert.equal((await run([changed])).findings, 0);
+  assert.equal((await run([changed])).findings, 0);
+  assert.equal(calls.length, 3);
+  assert.ok(calls[2].includes('<candidates>'));
+  assert.ok(calls[2].includes('new evidence'));
+  assert.equal((await run([focus])).findings, 1);
+  assert.equal(calls.length, 3);
+});
+
+test('unchanged visible inputs cannot cross PR, version, model or related-patch boundaries', async t => {
+  const state = await makeState(t);
+  let calls = 0;
+  const generateReview = async () => { calls++; return clean; };
+  const defaults = { ...options, state, baseSha: 'base', headSha: 'head', client: { model: 'm1', format: 'chat', generateReview } };
+  for (const delta of [{}, { pullNumber: 2 }, { headSha: 'next' }, { baseSha: 'next' }, { title: 'New' },
+    { prDescription: 'new' }, { client: { ...defaults.client, model: 'm2' } }, { client: { ...defaults.client, format: 'responses' } },
+    { files: [{ ...file, patch: patch + '+another()\n' }] }]) {
+    const before = calls;
+    await reviewPrBatches({ ...defaults, ...delta });
+    await reviewPrBatches({ ...defaults, ...delta });
+    assert.equal(calls, before + 1);
+  }
+});
+
+test('rejected candidates stay out of checkpoints and changed evidence gets a fresh decision', async t => {
+  const state = await makeState(t);
+  const stages = [];
+  const client = { async generateReview({ stage, input }) {
+    stages.push(stage);
+    if (stage === 'generation') return candidate;
+    return input.includes('reject it') ? '{"confirmed":[]}' : confirmed;
+  } };
+  const run = repositoryContext => reviewPrBatches({ ...options, client, state, repositoryContext });
+  const rejecting = [{ ...context('guard', 'other.py'), excerpt: 'reject it' }];
+  assert.equal((await run(rejecting)).findings, 0);
+  assert.equal(JSON.stringify(await state.entries()).includes(finding.title), false);
+  assert.equal((await run([])).findings, 1);
+  assert.equal((await run(rejecting)).findings, 0);
+  assert.deepEqual(stages, ['generation', 'verification', 'generation', 'verification']);
+});
+
 test('a fast slot picks up the third batch while the first is still in flight', async () => {
   const slow = Promise.withResolvers();
   const calls = [];
