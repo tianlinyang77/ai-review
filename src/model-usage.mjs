@@ -2,6 +2,10 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 const usageContext = new AsyncLocalStorage();
 
+export function currentModelTask() {
+  return usageContext.getStore()?.task;
+}
+
 function tokenCount(value) {
   return Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
@@ -32,29 +36,44 @@ function recordUsage(target, metadata = {}) {
 }
 
 export function createModelUsageMeter(client) {
-  const meteredClient = { ...client };
-  for (const method of ['generateReview', 'generateToolTurn']) {
-    if (typeof client[method] !== 'function') continue;
-    meteredClient[method] = async function(options = {}) {
+  const meteredClient = {
+    ...client,
+    async generateReview(options = {}) {
       const current = usageContext.getStore();
       const originalMetadata = options.onMetadata;
-      return client[method]({
+      return client.generateReview({
         ...options,
         onMetadata(metadata) {
-          if (current) recordUsage(current, metadata);
+          if (current) recordUsage(current.usage, metadata);
           originalMetadata?.(metadata);
         },
+        onTransport(measurement) {
+          if (current) {
+            const { timing } = current;
+            timing.modelWaitMs = addCount(timing.modelWaitMs, measurement.waitMs);
+            timing.modelRequests = addCount(timing.modelRequests, 1);
+            if (measurement.timedOut) timing.modelTimeouts = addCount(timing.modelTimeouts, 1);
+          }
+          options.onTransport?.(measurement);
+        },
       });
-    };
-  }
+    },
+  };
 
   return {
     client: meteredClient,
-    createScope(previousUsage) {
+    createScope(previousUsage, previousTiming) {
       const usage = normalizedUsage(previousUsage);
+      const timing = {
+        modelWaitMs: tokenCount(previousTiming?.modelWaitMs),
+        modelRequests: tokenCount(previousTiming?.modelRequests),
+        modelTimeouts: tokenCount(previousTiming?.modelTimeouts),
+      };
+      const context = { usage, timing, task: Symbol() };
       return {
-        run(task) { return usageContext.run(usage, task); },
+        run(task) { return usageContext.run(context, task); },
         snapshot() { return { ...usage }; },
+        timing() { return { ...timing }; },
       };
     },
   };

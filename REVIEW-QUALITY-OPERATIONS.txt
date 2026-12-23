@@ -1,3 +1,6 @@
+Historical instructions for commit 18feb35 only. For the current service, see README.md.
+https://github.com/tianlinyang77/ai-review/tree/18feb3500e72fae22c87b420924cf4ca84178d7f
+
 Bounded evidence RC1.1 — source published 2026-10-27
 
 Status

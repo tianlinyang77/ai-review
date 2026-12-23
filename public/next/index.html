@@ -1,64 +1,166 @@
 <!doctype html>
 <html lang="zh-CN" data-theme="light">
 <head>
-  <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="color-scheme" content="light dark"><title>AI Review · 运行看板</title>
-  <link rel="stylesheet" href="/next/base.css"><link rel="stylesheet" href="/next/dashboard.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <link rel="icon" href="/next/mark.svg">
+  <title>AI Review · 审查概览</title>
+  <link rel="stylesheet" href="/next/base.css">
+  <link rel="stylesheet" href="/next/dashboard.css">
 </head>
 <body>
-  <a class="skip-link" href="#main">跳到主要内容</a>
-  <aside class="sidebar">
-    <a class="wordmark" href="#overview" aria-label="AI Review 首页"><b class="brand-ai">AI</b> Review<span>ENGINEERING CONSOLE</span></a>
-    <div class="workspace-label">HYGON-AI <span>工作空间</span></div>
-    <nav aria-label="看板导航">
-      <a class="active" href="#overview">运行概览 <span>01</span></a>
-      <a href="#usage">Token 用量 <span>02</span></a>
-      <a href="#rankings">仓库排行 <span>03</span></a>
-      <a href="#queue">审查任务 <span>04</span></a>
-      <a href="#runtime">运行配置 <span>05</span></a>
-    </nav>
-    <div class="sidebar-bottom"><p>只读运维看板</p><small>任务元数据与用量统计<br>不展示代码或敏感日志</small><a href="/legacy/" target="_blank" rel="noreferrer">打开旧版看板</a></div>
-  </aside>
-  <div class="workspace">
-    <header class="console-top"><span>工作空间 <span class="divider">/</span> <strong>运行概览</strong></span><span class="preview-badge">只读监控</span></header>
-    <main id="main">
-      <section class="page-heading" id="overview">
-        <div><p class="eyebrow">REVIEW OPERATIONS</p><h1>审查运行概览</h1><p class="page-subtitle">追踪任务处理、模型用量，以及仓库的审查活动。</p></div>
-        <div class="heading-actions"><button class="quiet-button" id="themeToggle" type="button" aria-label="切换到深色主题">深色</button><span class="service-pill" id="servicePill"><span class="status-dot"></span><span>等待连接</span></span><button class="quiet-button" id="refreshButton" type="button">立即刷新</button></div>
-      </section>
-      <div class="demo-notice" id="demoNotice" hidden>本地预览使用演示数据，不代表线上状态。原版页面和线上服务均未改动。</div>
-      <div class="connection-error" id="connectionError" role="alert" hidden></div>
-      <section class="operations" aria-label="实时任务状态">
-        <article><span>等待执行</span><strong id="pendingMetric">—</strong><small>持久队列中的待执行任务</small></article>
-        <article><span>正在审查</span><strong id="runningMetric">—</strong><small id="workerMetric">工作线程 —</small></article>
-        <article class="attention-card"><span>需要关注</span><strong id="attentionMetric">—</strong><small>累计暂停记录，不是排队任务</small><button type="button" id="showAttention">查看任务</button></article>
-        <article><span>近 24 小时完成</span><strong id="completedMetric">—</strong><small id="repositoryMetric">涉及 — 个仓库</small></article>
-      </section>
-      <section id="usage" class="usage-section">
-        <div class="section-heading"><div><h2>模型用量</h2><p>输入与输出合计，推理 Token 不重复计数</p></div><div class="segmented" id="usageRange" aria-label="用量时间范围"><button type="button" data-window="last24h" aria-pressed="false">24 小时</button><button type="button" data-window="last7d" class="selected" aria-pressed="true">7 天</button><button type="button" data-window="last30d" aria-pressed="false">30 天</button><button type="button" data-window="all" aria-pressed="false">累计</button></div></div>
-        <section class="stat-row" aria-label="用量指标">
-          <article class="stat-panel tone-tokens"><div class="stat-label" id="tokenTotalLabel">近 7 天 Token</div><strong class="stat-value" id="tokenTotal">—</strong><p class="stat-sub" id="tokenTotalSub">等待计量数据</p><div class="spark" id="sparkTokens" aria-hidden="true"></div></article>
-          <article class="stat-panel tone-recent"><div class="stat-label">近 24 小时 Token</div><strong class="stat-value" id="token24h">—</strong><p class="stat-sub" id="token24hSub">—</p><div class="spark" id="sparkRecent" aria-hidden="true"></div></article>
-          <article class="stat-panel tone-requests"><div class="stat-label">所选范围 · 模型请求</div><strong class="stat-value" id="requestTotal">—</strong><p class="stat-sub" id="requestTotalSub">—</p><div class="spark" id="sparkRequests" aria-hidden="true"></div></article>
-          <article class="stat-panel tone-average"><div class="stat-label">所选范围 · 平均每次请求</div><strong class="stat-value" id="averageTokens">—</strong><p class="stat-sub" id="averageTokensSub">—</p><div class="spark" id="sparkAverage" aria-hidden="true"></div></article>
-        </section>
-        <div class="usage-grid">
-          <article class="panel chart-panel"><div class="panel-head"><div class="panel-title"><h2>Token 使用趋势</h2><p class="panel-meta" id="usageChartMeta">按 UTC 自然日聚合</p></div><ul class="legend"><li><span class="swatch swatch-input"></span>输入</li><li><span class="swatch swatch-output"></span>输出</li></ul></div><div class="chart-body"><div class="chart-host" id="usageChart"></div><p class="chart-empty" id="usageChartEmpty" hidden>当前窗口暂无计量数据。</p></div><details class="daily-details"><summary>查看每日明细</summary><div class="table-wrap"><table><caption class="sr-only">UTC 每日 Token 用量</caption><thead><tr><th>日期</th><th>输入</th><th>输出</th><th>合计</th></tr></thead><tbody id="dailyRows"></tbody></table></div></details></article>
-          <article class="panel split-panel"><div class="panel-head"><div class="panel-title"><h2>累计用量构成</h2><p class="panel-meta">从开始计量至今</p></div></div><div class="split-body"><ul class="meter-list"><li><span>输入 Token</span><strong id="meterInput">—</strong></li><li><span>输出 Token</span><strong id="meterOutput">—</strong></li><li><span>其中：推理 Token</span><strong id="meterReasoning">—</strong></li><li><span>已计量任务</span><strong id="meterJobs">—</strong></li></ul><div class="kind-split"><p class="kind-title">任务类型用量</p><div class="kind-row"><span class="kind-name">PR 审查</span><span class="kind-track" id="kindTrackPr"></span><span class="kind-value" id="kindValuePr">—</span></div><div class="kind-row"><span class="kind-name">CI 分析</span><span class="kind-track" id="kindTrackCi"></span><span class="kind-value" id="kindValueCi">—</span></div></div><p class="meter-note">推理 Token 包含在输出中。未上报用量的请求不计入统计，不能据此推断账单费用。</p><p class="meter-note">起点：<span id="meterSince">—</span></p></div></article>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="ico-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+    <symbol id="ico-tasks" viewBox="0 0 24 24"><path d="m3 6 2 2 3-4M11 6h10M3 13l2 2 3-4m3 2h10M4 20h2m5 0h10"/></symbol>
+    <symbol id="ico-bars" viewBox="0 0 24 24"><path d="M3 3v18h18M8 15v-4m5 4V5m5 10V8"/></symbol>
+    <symbol id="ico-repo" viewBox="0 0 24 24"><path d="M5 19V5a2 2 0 0 1 2-2h12v18H7a2 2 0 0 1 0-4h12M9 7h6"/></symbol>
+    <symbol id="ico-reload" viewBox="0 0 24 24"><path d="M20.4 11a8.5 8.5 0 1 0-2 6.6M21 4v7h-7"/></symbol>
+    <symbol id="ico-moon" viewBox="0 0 24 24"><path d="M21 14A9.15 9.15 0 0 1 10 3a9.1 9.1 0 1 0 11 11Z"/></symbol>
+    <symbol id="ico-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></symbol>
+    <symbol id="ico-sliders" viewBox="0 0 24 24"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></symbol>
+    <symbol id="ico-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2.5"/><path d="M16 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9q0 2 2 2"/></symbol>
+    <symbol id="ico-inbox" viewBox="0 0 24 24"><path d="M3 12h5l2 3h4l2-3h5m-18 0 3-8h12l3 8v7a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/></symbol>
+    <symbol id="ico-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 2.5 2.5 5.5-5.6"/></symbol>
+    <symbol id="ico-flag" viewBox="0 0 24 24"><path d="M5 21V4q4-2 8 0t7 0v10q-3 2-7 0t-8 0"/></symbol>
+    <symbol id="ico-layers" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></symbol>
+    <symbol id="ico-chip" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3M19 9h3m-3 6h3M9 9h6v6H9z"/></symbol>
+    <symbol id="ico-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="ico-x" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="ico-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="ico-out" viewBox="0 0 24 24"><path d="M6 18 18 6M7 6h11v11"/></symbol>
+    <symbol id="ico-pr" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2.3"/><circle cx="6" cy="19" r="2.3"/><circle cx="18" cy="19" r="2.3"/><path d="M6 8v8m12 0V9q0-4-4-4h-3m3-3-3 3 3 3"/></symbol>
+    <symbol id="ico-ci" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="5"/><path d="m10 8 6 4-6 4z"/></symbol>
+    <symbol id="ico-activity" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+    <symbol id="ico-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="ico-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.6"/></symbol>
+  </svg>
+  <a class="skip" href="#main">跳至主内容</a>
+  <header class="appbar">
+    <div class="wrap bar">
+      <a class="brand" href="#overview"><img src="/next/mark.svg" width="34" height="34" alt="">AI Review</a>
+      <nav aria-label="看板页面">
+        <a href="#overview"><i data-icon="grid"></i>运行概览</a>
+        <a href="#queue"><i data-icon="tasks"></i>审查任务</a>
+        <a href="#rankings"><i data-icon="repo"></i>仓库排行</a>
+        <a href="#usage"><i data-icon="bars"></i>模型用量</a>
+      </nav>
+      <div class="toolbar">
+        <span class="preview" id="preview" hidden>演示数据</span>
+        <span class="fresh" id="stamp" title="北京时间 · 每 15 秒自动刷新">正在连接</span>
+        <button class="icon-button" id="refresh" aria-label="立即刷新" title="立即刷新"><i data-icon="reload"></i></button>
+        <button class="icon-button" id="theme" aria-label="切换主题" title="切换主题"><i data-icon="moon"></i></button>
+        <button class="icon-button" id="settings" aria-label="运行配置与访问" title="运行配置与访问"><i data-icon="sliders"></i></button>
+      </div>
+    </div>
+  </header>
+  <main id="main" class="wrap" tabindex="-1">
+    <div class="heading">
+      <div class="heading-title"><h1 id="pageTitle">运行概览</h1><span class="pill" id="service">正在连接</span><span class="muted" id="coverage" hidden></span></div>
+      <div class="actions">
+        <div class="segment" id="period" role="group" aria-label="统计范围">
+          <button data-range="last24h" aria-pressed="true">24 小时</button>
+          <button data-range="last7d" aria-pressed="false">7 天</button>
+          <button data-range="last30d" aria-pressed="false">30 天</button>
+          <button data-range="all" aria-pressed="false">累计</button>
         </div>
+        <button id="brief" class="primary"><i data-icon="copy"></i>复制简报</button>
+      </div>
+    </div>
+    <div id="loading" class="panel empty" role="status" hidden><i data-icon="activity"></i>正在读取审查记录…</div>
+    <div id="alert" role="alert" class="notice" hidden></div>
+    <div id="cooldown" class="notice" hidden></div>
+    <section id="metrics" class="cards" aria-label="所选时段统计"></section>
+    <div class="analytics" id="analytics">
+      <section class="panel trend">
+        <div class="panel-head">
+          <h2 id="trendTitle">任务趋势</h2>
+          <div class="segment compact" id="trendSwitch" role="group" aria-label="趋势维度">
+            <button data-chart="tasks" aria-pressed="true">任务量</button>
+            <button data-chart="kinds" aria-pressed="false">PR / CI</button>
+            <button data-chart="findings" aria-pressed="false">问题数</button>
+          </div>
+        </div>
+        <div id="legend" class="legend"></div>
+        <div id="chart" tabindex="0" role="group" aria-label="趋势图，使用左右方向键查看各时段"></div>
+        <div id="chartTip" role="status" class="tooltip" hidden></div>
       </section>
-      <section id="rankings"><div class="section-heading"><div><h2>仓库洞察</h2><p>看看哪些仓库更活跃，模型用量集中在哪里</p></div></div><div class="ranking-grid">
-        <article class="panel ranking-panel"><div class="panel-head"><div class="panel-title"><h2>Token 消耗排行</h2><p class="panel-meta">累计 · 前 10 名</p></div><span class="panel-total" id="tokenUsageTotal">—</span></div><ol class="ranking-list" id="tokenUsageRanking"></ol><p class="ranking-empty" id="tokenUsageEmpty" hidden>暂无已计量仓库</p></article>
-        <article class="panel ranking-panel"><div class="panel-head"><div class="panel-title"><h2>活跃仓库</h2><p class="panel-meta">近 7 天 · 按任务数排序</p></div><span class="panel-total" id="activeRepositoryTotal">—</span></div><ol class="ranking-list" id="activeRepositoryRanking"></ol><p class="ranking-empty" id="activeRepositoryEmpty" hidden>近 7 天暂无审查任务</p></article>
-      </div></section>
-      <section id="queue"><div class="section-heading"><div><h2>审查任务</h2><p>展示最近 50 条记录；“需要关注”筛选会列出全部暂停任务</p></div><span class="muted">匹配 <span id="visibleCount">0</span> / <span id="totalCount">0</span> 条</span></div>
-        <article class="panel queue-panel"><div class="toolbar"><div class="segmented" id="kindFilters" aria-label="任务类型筛选"><button class="selected" aria-pressed="true" type="button" data-kind="all">全部</button><button aria-pressed="false" type="button" data-kind="pr">PR 审查</button><button aria-pressed="false" type="button" data-kind="ci">CI 分析</button></div><div class="filters"><label class="sr-only" for="statusFilter">任务状态</label><select id="statusFilter"><option value="all">所有状态</option><option value="running">正在审查</option><option value="queued">等待执行</option><option value="paused">需要关注</option><option value="done">已完成</option><option value="skipped">已跳过</option><option value="stale">已过期</option></select><label class="sr-only" for="repositorySearch">搜索仓库</label><input id="repositorySearch" type="search" placeholder="搜索仓库名称…" autocomplete="off"></div></div>
-        <p class="attention-summary" id="attentionSummary" hidden></p><div class="table-wrap"><table><thead><tr><th scope="col">仓库 / 任务</th><th scope="col">类型</th><th scope="col">状态 / 暂停原因</th><th scope="col">批次进度</th><th scope="col">最近变化</th></tr></thead><tbody id="queueBody"></tbody></table><div class="empty-state" id="emptyState" hidden><strong>没有匹配的任务</strong><span>试试其他仓库名称或筛选条件。</span><button id="clearFilters" class="quiet-button" type="button">清除筛选</button></div></div><footer class="pagination"><span id="pageInfo">第 1 / 1 页 · 每页 8 条</span><div><button id="previousPage" type="button" class="quiet-button">上一页</button><button id="nextPage" type="button" class="quiet-button">下一页</button></div></footer></article>
+      <section class="panel load" id="load">
+        <div class="panel-head"><h2>实时负载</h2><button class="text-link" id="loadInfo">运行配置<i data-icon="chevron"></i></button></div>
+        <div class="current">
+          <button data-scope="running"><span>审查中</span><b id="running">—</b></button>
+          <button data-scope="queued" title="包括首次排队、续审和退避中的任务"><span>待执行</span><b id="pending">—</b></button>
+          <button data-scope="backoff" title="尚未到最早重试时间的待执行任务"><span>其中退避</span><b id="backoff">—</b></button>
+        </div>
+        <div id="capacity"></div>
+        <div class="model-line"><i data-icon="chip"></i><strong id="model">—</strong><span id="modelWait"></span></div>
       </section>
-      <section id="runtime"><div class="section-heading"><div><h2>运行配置</h2><p>只读配置；模型已配置不等于模型健康探测通过</p></div></div><div class="runtime-grid"><article class="panel"><dl class="definition-list"><div><dt>当前模型</dt><dd id="modelName">—</dd></div><div><dt>接口格式</dt><dd id="apiFormat">—</dd></div><div><dt>运行时长</dt><dd id="uptime">—</dd></div></dl></article><article class="panel"><dl class="definition-list"><div><dt>活跃工作线程 / 配额</dt><dd id="queueWorkers">—</dd></div><div><dt>模型最大并发</dt><dd id="modelConcurrency">—</dd></div><div><dt>PR 自动审查</dt><dd id="prReviewState">—</dd></div><div><dt>CI 失败分析</dt><dd id="ciReviewState">—</dd></div></dl></article></div></section>
-      <footer class="page-footer"><span>AI Review · 只读运行看板</span><span>15 秒自动刷新 · 最后更新 <time id="lastUpdated">尚未连接</time></span></footer>
-    </main>
-  </div>
-  <dialog id="accessDialog"><form method="dialog" id="accessForm"><p class="eyebrow">受保护的运维入口</p><h2>连接运行看板</h2><p>访问令牌仅保存在当前标签页，请勿填写模型 API Key。</p><label><span>看板访问令牌</span><input id="accessToken" type="password" required autocomplete="off"></label><p id="accessError" class="form-error" role="alert"></p><button class="primary-button" type="submit">连接看板</button></form></dialog>
+      <section class="panel composition" id="composition" hidden></section>
+    </div>
+    <section class="panel latency" id="latency" aria-label="当前排队与近一小时服务指标" hidden>
+      <button data-scope="first">
+        <span>PR 待首次启动<i data-icon="chevron"></i></span><strong id="waitingFirst">—</strong>
+        <small id="firstLongest"></small>
+      </button>
+      <button id="waitHistory" aria-haspopup="dialog" title="查看近 24 小时每小时的首次排队时间和样本数">
+        <span>PR 首次排队 P90<i data-icon="chevron"></i></span><strong id="firstP90">—</strong>
+        <small id="firstSample"></small>
+        <small id="waitSpark" hidden></small>
+      </button>
+      <div>
+        <span title="已结束请求等待本服务模型并发名额的时间">模型等待 P90</span><strong id="modelP90">—</strong>
+        <small id="modelSample"></small>
+      </div>
+      <div>
+        <span>模型超时率</span><strong id="timeoutRate">—</strong>
+        <small id="timeoutSample"></small>
+      </div>
+    </section>
+    <section class="panel" id="taskPanel">
+      <div class="queue-top">
+        <h2>任务动态</h2>
+        <div class="filters">
+          <label class="search"><i data-icon="search"></i><input id="search" type="search" aria-label="搜索仓库或编号" placeholder="搜索仓库或编号" autocomplete="off"></label>
+          <select id="kind" aria-label="任务类型"><option value="all">全部类型</option><option value="pr">PR 审查</option><option value="ci">CI 任务</option></select>
+          <select id="status" aria-label="任务状态"></select>
+        </div>
+      </div>
+      <div id="tabs" class="tabs" role="group" aria-label="任务范围">
+        <button data-tab="active" aria-pressed="true">当前队列 <span id="activeCount"></span></button>
+        <button data-tab="recent" aria-pressed="false">最近记录 <span id="recentCount"></span></button>
+        <button data-tab="paused" aria-pressed="false" title="累计暂停记录">暂停记录 <span id="pausedCount"></span></button>
+        <a class="text-link" href="#queue" id="allTasks">查看列表<i data-icon="chevron"></i></a>
+      </div>
+      <div id="queueNote" class="queue-note" hidden></div>
+      <div id="taskContent"></div>
+      <div class="pagination">
+        <span id="match"></span><button id="clear" class="text-link">重置筛选</button>
+        <span id="pageInfo"></span>
+        <button class="icon-button" id="prev" aria-label="上一页"><i data-icon="chevron"></i></button>
+        <button class="icon-button" id="next" aria-label="下一页"><i data-icon="chevron"></i></button>
+      </div>
+    </section>
+    <section id="ranks" class="rank-grid" hidden></section>
+    <section id="daily" class="panel" hidden></section>
+    <footer><span>HYGON-AI<span class="foot-sep">/</span>通用审查服务</span><button id="info" class="text-link"><i data-icon="info"></i>统计口径</button><span>北京时间 · 每 15 秒刷新</span></footer>
+  </main>
+  <dialog id="connect" aria-labelledby="connectTitle">
+    <form id="login">
+      <div class="brand"><img src="/next/mark.svg" width="34" height="34" alt="">AI Review</div>
+      <h1 id="connectTitle">连接审查看板</h1>
+      <p>使用看板访问令牌查看 HYGON-AI 的审查任务和模型用量。</p>
+      <label for="token">访问令牌</label>
+      <input type="password" id="token" placeholder="请输入看板令牌" required autocomplete="off">
+      <p id="loginError" role="alert" hidden></p>
+      <button class="primary">连接看板</button>
+      <small>令牌仅保存在当前标签页。请勿使用模型 API 密钥。</small>
+    </form>
+  </dialog>
+  <dialog id="detail" aria-labelledby="detailTitle">
+    <div class="panel-head"><h2 id="detailTitle"></h2><button class="icon-button" id="close" aria-label="关闭"><i data-icon="x"></i></button></div>
+    <div id="detailBody"></div>
+  </dialog>
+  <div id="toast" hidden role="status"></div>
   <script type="module" src="/next/dashboard.js"></script>
-</body></html>
+</body>
+</html>

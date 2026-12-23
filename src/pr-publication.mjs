@@ -1,9 +1,10 @@
 import { digest } from './review-state.mjs';
+import { applyPendingCiBackfeeds, ciBackfeedIsCurrent } from './ci-backfeed.mjs';
+import { githubRetryDecision, modelTimeoutDecision } from './retry-policy.mjs';
 import { restrictedCiMessage, safeGateStatus } from './ci-publication.mjs';
 
 const MAX_FILE_ROWS = 20;
 const MAX_UNPOSITIONED_FINDINGS = 5;
-const MAX_UNCERTAIN_CANDIDATES = 5;
 const priorities = ['P1', 'P2', 'P3'];
 
 const sensitivePatterns = [
@@ -95,21 +96,13 @@ function inlineBody(finding) {
     `**证据与影响：** ${safeText(finding.evidence)} ${safeText(finding.impact)}`,
     '',
     `**修改建议：** ${safeText(finding.suggestion)}`,
-    ...alsoAt(finding),
   ].join('\n');
 }
 
-// Other places the same root cause was reported (merged across batches).
-function alsoAt(finding) {
-  const places = Array.isArray(finding.alsoReportedAt) ? finding.alsoReportedAt.filter(place => typeof place === 'string').slice(0, 5) : [];
-  return places.length ? ['', `**同一根因也涉及：** ${places.map(code).join('、')}`] : [];
-}
-
-function statusFor({ partial, findings, uncertainCount = 0 }) {
+function statusFor({ partial, findings }) {
   if (partial) return { icon: '⚪', label: '审查未完成', description: '部分内容未完成审查，当前结论不代表全部改动。' };
   if (findings.some(finding => finding.priority === 'P1')) return { icon: '🔴', label: '需要修改', description: '发现有明确证据的高优先级问题。' };
   if (findings.length) return { icon: '🟡', label: '建议修改', description: '发现有明确证据的问题，建议核对并处理。' };
-  if (uncertainCount) return { icon: '🟡', label: '待人工确认', description: '存在尚未确认或排除的候选，请核对后再判断本次改动。' };
   return { icon: '🟢', label: '未发现有明确证据的问题', description: '在已提供并完成审查的 diff 范围内未形成可确认问题。' };
 }
 
@@ -146,22 +139,6 @@ function unpositionedSection(findings) {
   return `<details>\n<summary>无法定位到 diff 行的问题（${findings.length}）</summary>\n\n${shown}${omitted ? `\n\n> 其余 ${omitted} 项未在总评中展开，避免评论过长。` : ''}\n\n</details>`;
 }
 
-// Candidates the verifier could neither confirm nor refute. They are not
-// findings: no inline comments, folded by default, and never a green status.
-function uncertainSection(candidates) {
-  if (!candidates.length) return '';
-  const shown = candidates.slice(0, MAX_UNCERTAIN_CANDIDATES).map(candidate => [
-    `#### ${candidate.priority} · ${safeText(candidate.title)}`,
-    '',
-    `- 位置：${code(candidate.file)}${Number.isInteger(candidate.line) ? `:${candidate.line}` : ''}`,
-    `- 触发条件：${safeText(candidate.trigger)}`,
-    `- 证据与影响：${safeText(candidate.evidence)} ${safeText(candidate.impact)}`,
-    candidate.verifierReason ? `- 复核意见：${safeText(candidate.verifierReason)}` : '',
-  ].filter(Boolean).join('\n')).join('\n\n');
-  const omitted = candidates.length - Math.min(candidates.length, MAX_UNCERTAIN_CANDIDATES);
-  return `<details>\n<summary>需人工确认的候选（${candidates.length}）</summary>\n\n复核既未能确证、也未找到反证，可能是误报，请维护者判断。\n\n${shown}${omitted ? `\n\n> 其余 ${omitted} 项未展开。` : ''}\n\n</details>`;
-}
-
 export function buildPrReviewPublication({ pr, files, result, pullNumber = pr?.number }) {
   const rawFindings = Array.isArray(result.reviewFindings) ? result.reviewFindings : [];
   const safeFindings = rawFindings.filter(findingIsSafe);
@@ -179,9 +156,8 @@ export function buildPrReviewPublication({ pr, files, result, pullNumber = pr?.n
     }
   }
 
-  const rawUncertain = Array.isArray(result.reviewUncertain) ? result.reviewUncertain : [];
   const partial = Boolean(result.partial || findingSafetyFiltered);
-  const status = statusFor({ partial, findings: safeFindings, uncertainCount: rawUncertain.length });
+  const status = statusFor({ partial, findings: safeFindings });
   const additions = files.reduce((total, file) => total + (Number.isSafeInteger(file.additions) ? file.additions : 0), 0);
   const deletions = files.reduce((total, file) => total + (Number.isSafeInteger(file.deletions) ? file.deletions : 0), 0);
   const rows = selectFileRows(files, safeFindings).map(file => {
@@ -192,8 +168,6 @@ export function buildPrReviewPublication({ pr, files, result, pullNumber = pr?.n
   const candidateCount = Math.max(Number.isSafeInteger(result.candidateCount) ? result.candidateCount : rawFindings.length, rawFindings.length);
   const verificationFiltered = Math.max(0, Number.isSafeInteger(result.verificationFiltered)
     ? result.verificationFiltered : candidateCount - rawFindings.length);
-  const safeUncertain = rawUncertain.filter(candidate => findingIsSafe(candidate) && !hasSensitiveContent(candidate.verifierReason));
-  const uncertainSafetyFiltered = rawUncertain.length - safeUncertain.length;
   const coverage = `共 ${Number.isSafeInteger(result.totalFiles) ? result.totalFiles : files.length} 个文件，已完整审查 ${result.reviewedFiles || 0} 个` +
     `${result.partialFiles ? `，部分审查 ${result.partialFiles} 个` : ''}${result.pendingFiles ? `，待审查 ${result.pendingFiles} 个` : ''}。`;
   const failures = Array.isArray(result.failureSummary) && result.failureSummary.length
@@ -209,7 +183,6 @@ export function buildPrReviewPublication({ pr, files, result, pullNumber = pr?.n
     '',
     status.description,
     safeFindings.length ? `\n已确认 ${safeFindings.length} 个问题，其中 ${comments.length} 个已添加到对应代码行。` : '',
-    safeUncertain.length ? `\n另有 ${safeUncertain.length} 个候选需人工确认，见下方折叠区。` : '',
     '',
     '<details>',
     '<summary>变更概览</summary>',
@@ -230,14 +203,12 @@ export function buildPrReviewPublication({ pr, files, result, pullNumber = pr?.n
     '',
     unpositionedSection(unpositioned),
     unpositioned.length ? '' : '',
-    uncertainSection(safeUncertain),
-    safeUncertain.length ? '' : '',
     '<details>',
     '<summary>审查信息</summary>',
     '',
     `- 变更统计：${Number.isSafeInteger(result.totalFiles) ? result.totalFiles : files.length} 个文件，+${additions}/-${deletions}。`,
     `- 覆盖情况：${coverage}`,
-    `- 候选问题：${candidateCount} 项；已确认：${rawFindings.length} 项；需人工确认：${rawUncertain.length} 项；证据复核否决：${verificationFiltered} 项；发布前敏感信息保护：${safetyFiltered + uncertainSafetyFiltered} 项。${failures}`,
+    `- 候选问题：${candidateCount} 项；证据复核过滤：${verificationFiltered} 项；发布前敏感信息保护：${safetyFiltered} 项。${failures}`,
     '- 本服务以 GitHub 提供的 PR diff 为审查主体，PR 描述与按相关性选取的仓库片段仅用于核验；未执行代码或重跑测试，结论仍需维护者核验。',
     '',
     '</details>',
@@ -247,6 +218,51 @@ export function buildPrReviewPublication({ pr, files, result, pullNumber = pr?.n
   const fingerprint = digest({ headSha: pr?.head?.sha, body, comments }).slice(0, 24);
   const marker = `<!-- github-ai-review:v1:${pullNumber}:${pr?.head?.sha}:${fingerprint} -->`;
   return { body: `${marker}\n${body}`, comments, marker, fingerprint, safetyFiltered, status: status.label };
+}
+
+export async function finalizePrReview({ job, result, octokit, owner, repo, currentPr, files, botLogin, isCurrent, ciBackfeedState, ciState }) {
+  const { repository, pullNumber } = job;
+  if (result.cancelled || !await isCurrent()) return { status: 'stale' };
+  const summary = { batches: result.batches, completed: result.completed, pending: result.pending,
+    failures: result.failures, findings: result.findings, reviewedFiles: result.reviewedFiles, partial: result.partial };
+  if (result.providerFailure) return { providerFailure: result.providerFailure, summary };
+  if (result.yielded && result.pending) return { yielded: true, summary };
+  const timeout = result.timeoutFailures ? modelTimeoutDecision(job) : null;
+  if (timeout?.status === 'queued') return { ...timeout, summary };
+
+  const publication = await publishPrReview({ octokit, owner, repo, pullNumber, pr: currentPr, files, result, botLogin, isCurrent });
+  if (publication.stale) return { status: 'stale' };
+  try {
+    let preferredReview = Number.isSafeInteger(publication.reviewId) && typeof publication.reviewBody === 'string'
+      ? { id: publication.reviewId, body: publication.reviewBody } : null;
+    const backfeed = await applyPendingCiBackfeeds({ state: ciBackfeedState, successState: ciState, repository, pullNumber,
+      headSha: currentPr.head.sha,
+      apply: async record => {
+        const outcome = await updateReviewWithCiEvidence({ octokit, owner, repo, pullNumber, headSha: currentPr.head.sha,
+          botLogin, run: record.run, result: record.result, restricted: record.restricted,
+          reviewId: preferredReview?.id, reviewBody: preferredReview?.body,
+          isCurrent: async () => await isCurrent() &&
+            await ciBackfeedIsCurrent({ octokit, owner, repo, headSha: currentPr.head.sha, run: record.run }) });
+        if (outcome.integrated && typeof outcome.body === 'string') preferredReview = { id: outcome.reviewId, body: outcome.body };
+        return outcome;
+      } });
+    if (backfeed.applied || backfeed.deferred) {
+      console.log(`[Review] ci-backfeed repository=${repository} pr=${pullNumber} applied=${backfeed.applied} deferred=${backfeed.deferred}`);
+    }
+    await deleteProgressComment({ octokit, owner, repo, pullNumber, headSha: currentPr.head.sha, botLogin });
+  } catch (error) {
+    // Replaying the PR after a published partial review could create a second review with a different fingerprint.
+    const { githubFailure } = githubRetryDecision(job, error) ?? {};
+    console.error('[Review queue] ' + JSON.stringify({ job: job.id, reason: 'review_followup_failed', ...githubFailure }));
+    return { status: 'paused', reason: 'review_followup_failed', summary, githubFailure };
+  }
+
+  console.log(
+    `[Review] ${result.partial ? 'partial' : 'complete'} repository=${repository} pr=${pullNumber} batches=${result.batches} completed=${result.completed} pending=${result.pending} failedBatches=${result.failures}`,
+  );
+  if (timeout) return { ...timeout, summary };
+  return { status: result.retryableVerificationFailures ? 'retry' : result.pending || result.failures ? 'paused' : 'done',
+    retryableVerificationFailures: result.retryableVerificationFailures, summary };
 }
 
 export async function publishPrReview({ octokit, owner, repo, pullNumber, pr, files, result, botLogin, isCurrent = async () => true }) {
@@ -263,6 +279,7 @@ export async function publishPrReview({ octokit, owner, repo, pullNumber, pr, fi
     pull_number: pullNumber,
     commit_id: pr.head.sha,
     event: 'COMMENT',
+    request: { retries: 0 },
     body: publication.body,
     comments: publication.comments,
   });
@@ -287,7 +304,12 @@ export function safeCiBackfeedResult(result, restricted = false) {
 export function renderCiBackfeed({ run, result, restricted = false }) {
   const start = `<!-- github-ai-ci-backfeed:${run.id}:${run.run_attempt || 1}:start -->`;
   const end = `<!-- github-ai-ci-backfeed:${run.id}:${run.run_attempt || 1}:end -->`;
-  if (run.conclusion === 'success') return `${start}\n<details>\n<summary>CI 结果：${restricted ? '质量门禁已通过' : '该运行已通过'}</summary>\n\n该运行第 ${run.run_attempt || 1} 次执行已通过，此前该运行的失败提示已更新。此状态仅对应本次 CI，不改变 PR 的代码审查结论。\n\n</details>\n${end}`;
+  if (run.conclusion === 'success') {
+    const recovery = run.supersededRunIds?.length
+      ? '同一提交的后续工作流运行已通过，此前对应工作流的失败提示已更新。'
+      : `该运行第 ${run.run_attempt || 1} 次执行已通过，此前该运行的失败提示已更新。`;
+    return `${start}\n<details>\n<summary>CI 结果：${restricted ? '质量门禁已通过' : '该运行已通过'}</summary>\n\n${recovery}此状态仅对应本次 CI，不改变 PR 的代码审查结论。\n\n</details>\n${end}`;
+  }
   if (restricted) {
     const message = restrictedCiMessage(safeGateStatus(result?.gateStatus));
     return `${start}\n<details>\n<summary>CI 结果：${message.title}</summary>\n\n${message.body}\n\n敏感命中原文、字段值、路径和日志引用不在评论中展示。\n\n</details>\n${end}`;
@@ -306,8 +328,9 @@ export function renderCiBackfeed({ run, result, restricted = false }) {
 
 function mergeCiSection(body, section, run) {
   const existing = [...body.matchAll(/<!-- github-ai-ci-backfeed:(\d+):(\d+):start -->[\s\S]*?<!-- github-ai-ci-backfeed:\1:\2:end -->/g)]
-    .filter(match => match[1] === String(run.id));
-  if (existing.some(match => Number(match[2]) > (run.run_attempt || 1))) return body;
+    .filter(match => match[1] === String(run.id) ||
+      (run.conclusion === 'success' && run.supersededRunIds?.includes(Number(match[1]))));
+  if (existing.some(match => match[1] === String(run.id) && Number(match[2]) > (run.run_attempt || 1))) return body;
   // A success notification only repairs an existing failure; do not spam every
   // green workflow into the PR review. Other workflow runs and PR text survive.
   if (run.conclusion === 'success' && !existing.length) return body;
@@ -332,7 +355,8 @@ export async function updateReviewWithCiEvidence({ octokit, owner, repo, pullNum
       reviews = await octokit.paginate(octokit.rest.pulls.listReviews, {
         owner, repo, pull_number: pullNumber, per_page: 100,
       });
-    } catch {
+    } catch (error) {
+      if (error.name === 'HttpError') throw error;
       return { integrated: false, reason: 'review_lookup_failed' };
     }
     const prefix = `<!-- github-ai-review:v1:${pullNumber}:${headSha}:`;
@@ -349,7 +373,8 @@ export async function updateReviewWithCiEvidence({ octokit, owner, repo, pullNum
   if (Buffer.byteLength(body, 'utf8') >= 65000 || !await isCurrent()) return { integrated: false, reason: 'stale_or_too_long' };
   try {
     await octokit.rest.pulls.updateReview({ owner, repo, pull_number: pullNumber, review_id: review.id, body });
-  } catch {
+  } catch (error) {
+    if (error.name === 'HttpError') throw error;
     return { integrated: false, reason: 'review_update_failed' };
   }
   return { integrated: true, updated: true, reviewId: review.id, body };
@@ -370,7 +395,8 @@ export async function upsertProgressComment({ octokit, owner, repo, pullNumber, 
     await octokit.rest.issues.updateComment({ owner, repo, comment_id: previous.id, body: renderedBody });
     return previous.id;
   }
-  const { data } = await octokit.rest.issues.createComment({ owner, repo, issue_number: pullNumber, body: renderedBody });
+  const { data } = await octokit.rest.issues.createComment({ owner, repo, issue_number: pullNumber,
+    body: renderedBody, request: { retries: 0 } });
   return data?.id;
 }
 

@@ -1,57 +1,160 @@
 import http from 'node:http';
 import fs from 'node:fs/promises';
-import { dashboardHeaders, loadDashboardAssets } from '../src/dashboard.mjs';
+import { createDashboardSnapshot, dashboardHeaders, loadDashboardAssets } from '../src/dashboard.mjs';
 
 const assets = await loadDashboardAssets();
+for (const path of ['/', '/next/']) {
+  const page = assets.get(path);
+  page.body = page.body.toString().replace('<body', '<body data-preview="true"');
+}
 const previewHeaders = contentType => ({
   ...dashboardHeaders(contentType),
   'content-security-policy': dashboardHeaders(contentType)['content-security-policy']
     .replace("style-src 'self'", "style-src 'self' 'unsafe-inline'")
     .replace("frame-ancestors 'none'", "frame-ancestors 'self'"),
 });
-const now = Date.now();
-const sample = {
-  generatedAt: new Date(now).toISOString(),
-  service: { status: 'healthy', statusLabel: '服务正常', uptimeSeconds: 293820, automaticPrReview: true, ciFailureReview: true },
-  totals: { pending: 3, running: 2, attention: 1, completed24h: 18, repositories: 4, all: 24 },
-  runtime: { activeWorkers: 2, queueWorkers: 4, modelConcurrency: 8, model: 'GLM-5.3-Flash', apiFormat: 'openai-chat', modelConfigured: true },
-  rankings: {
-    windowDays: 7,
-    activeRepositories: [
-      { repository: 'HYGON-AI/sglang-das', href: 'https://github.com/HYGON-AI/sglang-das', tasks: 42, pr: 18, ci: 24, ageSeconds: 94 },
-      { repository: 'HYGON-AI/Megatron-LM-das', href: 'https://github.com/HYGON-AI/Megatron-LM-das', tasks: 31, pr: 14, ci: 17, ageSeconds: 360 },
-      { repository: 'HYGON-AI/runtime', href: 'https://github.com/HYGON-AI/runtime', tasks: 19, pr: 12, ci: 7, ageSeconds: 2800 },
-      { repository: 'HYGON-AI/DeepEP-das', href: 'https://github.com/HYGON-AI/DeepEP-das', tasks: 11, pr: 8, ci: 3, ageSeconds: 7200 },
-    ],
-    tokenUsage: {
-      trackedJobs: 58, requests: 186, inputTokens: 824300, outputTokens: 267500, reasoningTokens: 211900, totalTokens: 1091800,
-      repositories: [
-        { repository: 'HYGON-AI/sglang-das', href: 'https://github.com/HYGON-AI/sglang-das', inputTokens: 412000, outputTokens: 143000, reasoningTokens: 118000, totalTokens: 555000 },
-        { repository: 'HYGON-AI/Megatron-LM-das', href: 'https://github.com/HYGON-AI/Megatron-LM-das', inputTokens: 236000, outputTokens: 74500, reasoningTokens: 59000, totalTokens: 310500 },
-        { repository: 'HYGON-AI/runtime', href: 'https://github.com/HYGON-AI/runtime', inputTokens: 121000, outputTokens: 34000, reasoningTokens: 26000, totalTokens: 155000 },
-        { repository: 'HYGON-AI/DeepEP-das', href: 'https://github.com/HYGON-AI/DeepEP-das', inputTokens: 55300, outputTokens: 16000, reasoningTokens: 8900, totalTokens: 71300 },
-      ],
+const minute = 60_000;
+const repositories = [
+  'vllm-plugin-das', 'inference-cookbook-das', 'pytorch-das', 'sglang-das', 'verl-das', 'Megatron-LM-das',
+].map(name => `HYGON-AI/${name}`);
+
+function sampleHistory(now) {
+  // A fixed seed keeps chart and ranking comparisons reproducible on refresh.
+  let seed = 20261217;
+  const pick = limit => {
+    seed = seed * 16807 % 2147483647;
+    return seed % limit;
+  };
+  const rows = [];
+  const hourly = [2, 1, 1, 1, 1, 1, 2, 3, 5, 8, 11, 8, 4, 7, 10, 13, 11, 7, 5, 8, 7, 5, 4, 2];
+  for (let hour = 30 * 24 - 1; hour >= 0; hour--) {
+    const end = now - hour * 60 * minute;
+    const beijing = new Date(end + 8 * 60 * minute);
+    const weekend = [0, 6].includes(beijing.getUTCDay());
+    const volume = hourly[beijing.getUTCHours()] + pick(4) - 1;
+    const count = Math.max(1, weekend ? Math.round(volume / 2) : volume);
+    for (let i = 0; i < count; i++) {
+      const repository = repositories[Math.min(pick(repositories.length), pick(repositories.length))];
+      const kind = pick(5) < 3 ? 'pr' : 'ci';
+      // Keep one completed task per hour. Longer reviews can span two chart buckets.
+      const updatedAt = end - (3 + pick(i === 0 ? 30 : 55)) * minute;
+      const createdAt = updatedAt - (1 + pick(25)) * minute;
+      if (i > 0 && pick(10) === 0) {
+        const outcome = kind === 'pr' ? { status: 'skipped', reason: 'upstream_sync_pr' }
+          : { status: 'stale', reason: 'run_attempt_changed_or_unfinished' };
+        rows.push({ repository, kind, createdAt, updatedAt, ...outcome });
+        continue;
+      }
+      const batches = 1 + pick(8);
+      const requests = kind === 'pr' ? batches + pick(4) : 1 + pick(3);
+      const inputTokens = requests * (1800 + pick(7200));
+      const outputTokens = requests * (300 + pick(1100));
+      const firstStartedAt = createdAt + Math.min((updatedAt - createdAt) * 0.8, requests * (volume >= 10 ? 31000 : 4200));
+      rows.push({
+        repository, kind, status: 'done', createdAt, updatedAt,
+        timingTracked: true, queuedAt: createdAt, firstStartedAt, executionMs: updatedAt - firstStartedAt,
+        modelTiming: { modelRequests: requests, modelTimeouts: 0, modelWaitMs: requests * 870 },
+        summary: kind === 'pr' ? { batches, completed: batches, findings: pick(2) ? 0 : 1 + pick(3) } : {},
+        usage: { requests, inputTokens, outputTokens, reasoningTokens: Math.floor(outputTokens * 0.6),
+          totalTokens: inputTokens + outputTokens },
+      });
+    }
+  }
+  return rows;
+}
+
+function sampleJobs(now, activeWorkers, count) {
+  const rows = sampleHistory(now);
+  rows.push(
+    { repository: repositories[0], kind: 'pr', status: 'paused', createdAt: now - 47 * minute,
+      updatedAt: now - 12 * minute, reason: 'model_timeout_exhausted', timeoutRetries: 1 },
+    { repository: repositories[1], kind: 'ci', status: 'paused', createdAt: now - 81 * minute,
+      updatedAt: now - 68 * minute, summary: { unfinished: 2 } },
+    { repository: repositories[2], kind: 'pr', status: 'paused', createdAt: now - 180 * minute,
+      updatedAt: now - 164 * minute, reason: 'github_write_uncertain', githubFailure: { category: 'unavailable' } },
+  );
+  for (let i = 0; i < count; i++) {
+    const kind = i % 3 === 1 ? 'ci' : 'pr';
+    const running = i < activeWorkers;
+    const job = {
+      repository: repositories[i % repositories.length], kind, status: running ? 'running' : 'queued',
+      createdAt: now - (count - i) * minute, timingTracked: true,
+    };
+    job.queuedAt = job.createdAt;
+    if (running) {
+      job.firstStartedAt = job.startedAt = job.updatedAt = job.createdAt + (i + 1) * 31000;
+      job.modelTiming = { modelRequests: 7 - i, modelTimeouts: i === 0 ? 1 : 0, modelWaitMs: 13100 - i * 4000 };
+      if (kind === 'pr') job.summary = { completed: 5 - i, batches: 8 + i };
+    } else if (i === activeWorkers || i === 5) {
+      job.firstStartedAt = job.createdAt + 24000;
+      job.queuedAt = job.updatedAt = now - minute;
+      job.executionMs = job.updatedAt - job.firstStartedAt;
+      job.modelTiming = { modelRequests: 4, modelTimeouts: i === 5 ? 0 : 1, modelWaitMs: 9800 };
+      if (i === 5) {
+        job.reason = 'pr_yielded';
+        job.yieldedAt = job.queuedAt;
+        job.summary = { completed: 3, batches: 12 };
+      } else {
+        job.reason = 'github_retry_scheduled';
+        job.githubFailure = { category: 'rate_limit' };
+        job.githubRetries = 1;
+        job.notBefore = now + 2 * minute;
+      }
+    }
+    rows.push(job);
+  }
+  rows.forEach((job, i) => {
+    if (job.kind === 'pr') job.pullNumber = 100 + i;
+    else job.runId = 34800000000 + i;
+  });
+  return rows;
+}
+
+async function sampleSnapshot(state) {
+  const now = Date.now();
+  const busy = state === 'busy';
+  const cooldown = state === 'cooldown';
+  const activeWorkers = state === 'empty' || cooldown ? 0 : 4;
+  const rows = state === 'empty' ? [] : sampleJobs(now, activeWorkers, busy ? 60 : 10);
+  const snapshot = await createDashboardSnapshot({
+    queue: { store: { entries: async () => rows } }, now, uptimeSeconds: cooldown ? 480 : 293820 + process.uptime(),
+    activeWorkers, queueWorkers: 6, modelConcurrency: 8,
+    modelStats: {
+      modelWindowSeconds: cooldown ? 480 : 3600,
+      modelRequests: rows.length ? 128 : 0, modelTimeouts: rows.length ? 2 : 0,
+      p90ModelWaitSeconds: rows.length ? (busy ? 34 : 2.4) : null,
     },
-  },
-  counts: { queued: 3, running: 2, paused: 1, done: 16, skipped: 1, stale: 1 },
-  jobs: [
-    { repository: 'HYGON-AI/sglang-das', kind: 'pr', reference: 'PR #375', href: 'https://github.com/HYGON-AI/sglang-das/pull/375', status: 'running', statusLabel: '审查中', reason: null, ageSeconds: 94, progress: { completed: 4, total: 7, findings: 2, failures: 0 } },
-    { repository: 'HYGON-AI/Megatron-LM-das', kind: 'ci', reference: 'Run 34445452779', href: 'https://github.com/HYGON-AI/Megatron-LM-das/actions/runs/34445452779', status: 'queued', statusLabel: '等待中', reason: null, ageSeconds: 360, progress: { completed: 0, total: 0, findings: 0, failures: 0 } },
-    { repository: 'HYGON-AI/sglang-das', kind: 'ci', reference: 'Run 34765339911', href: 'https://github.com/HYGON-AI/sglang-das/actions/runs/34765339911', status: 'paused', statusLabel: '需处理', reason: '任务执行异常', ageSeconds: 1320, progress: { completed: 3, total: 4, findings: 1, failures: 1 } },
-    { repository: 'HYGON-AI/runtime', kind: 'pr', reference: 'PR #330', href: 'https://github.com/HYGON-AI/runtime/pull/330', status: 'done', statusLabel: '已完成', reason: null, ageSeconds: 2800, progress: { completed: 5, total: 5, findings: 0, failures: 0 } },
-    { repository: 'HYGON-AI/DeepEP-das', kind: 'pr', reference: 'PR #42', href: 'https://github.com/HYGON-AI/DeepEP-das/pull/42', status: 'done', statusLabel: '已完成', reason: null, ageSeconds: 7200, progress: { completed: 8, total: 8, findings: 3, failures: 0 } },
-  ],
-};
+    modelPressure: { active: busy ? 8 : activeWorkers ? 6 : 0, waiting: busy ? 4 : 0,
+      retryAt: cooldown ? now + 2 * minute : 0, probing: false },
+    model: 'GLM-5.3-Flash', apiFormat: 'openai-chat', modelConfigured: true,
+  });
+  // Demo identifiers must never lead viewers to unrelated real PRs or CI runs.
+  for (const job of [...snapshot.jobs, ...snapshot.attentionJobs, ...snapshot.activeJobs]) {
+    job.href = `https://github.com/${job.repository}`;
+  }
+  return snapshot;
+}
 
 const portIndex = process.argv.indexOf('--port');
 const port = portIndex >= 0 ? Number.parseInt(process.argv[portIndex + 1], 10) : 4173;
 const referenceIndex = process.argv.indexOf('--reference');
 const reference = referenceIndex >= 0 ? await fs.readFile(process.argv[referenceIndex + 1]) : null;
-const server = http.createServer((request, response) => {
-  const pathname = new URL(request.url || '/', 'http://localhost').pathname;
+const server = http.createServer(async (request, response) => {
+  const { pathname, searchParams } = new URL(request.url || '/', 'http://localhost');
   if (request.method === 'GET' && pathname === '/api/dashboard') {
-    response.writeHead(200, previewHeaders('application/json; charset=utf-8'));
-    response.end(JSON.stringify({ ...sample, generatedAt: new Date().toISOString() }));
+    const state = searchParams.get('state');
+    const headers = previewHeaders('application/json; charset=utf-8');
+    if (state === 'unauthorized') {
+      response.writeHead(401, { ...headers, 'www-authenticate': 'Bearer' });
+      response.end(JSON.stringify({ error: 'unauthorized' }));
+    } else if (state === 'error') {
+      response.writeHead(500, headers);
+      response.end(JSON.stringify({ error: 'dashboard_unavailable' }));
+    } else {
+      const snapshot = await sampleSnapshot(state);
+      response.writeHead(200, headers);
+      response.end(JSON.stringify(snapshot));
+    }
     return;
   }
   if (request.method === 'GET' && pathname === '/qa-reference.png' && reference) {
@@ -77,4 +180,4 @@ const server = http.createServer((request, response) => {
   response.end('Not found');
 });
 
-server.listen(port, '0.0.0.0', () => console.log(`Dashboard preview listening on http://0.0.0.0:${port}`));
+server.listen(port, '127.0.0.1', () => console.log(`Dashboard preview listening on http://127.0.0.1:${server.address().port}`));
